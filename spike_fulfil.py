@@ -171,6 +171,27 @@ def for_sale(story_toml: str, seed: int) -> str:
     return f"{head}\ncommercial = true\nseed = {seed}\n{sep}{tables}"
 
 
+SHORT_TOLERANCE = 0.85   # a film under 85% of the asked length is held to length
+
+
+def hold_to_length(src: Path, dst: Path, target: float) -> Path:
+    """A film that came out short, its last frame (the brand line) held to `target` seconds while its
+    sound fades out. The voice paces each shot, so a terse script runs short of the buyer's length."""
+    have = media_seconds(src)
+    if have >= target * SHORT_TOLERANCE:
+        return src
+    fade = min(0.8, have / 4)
+    r = subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(src), "-filter_complex",
+                        f"[0:v]tpad=stop_mode=clone:stop_duration={target - have:.3f}[v];"
+                        f"[0:a]afade=t=out:st={have - fade:.3f}:d={fade:.3f},apad=whole_dur={target:.3f}[a]",
+                        "-map", "[v]", "-map", "[a]", "-t", f"{target:.3f}", "-c:v", "libx264", "-preset", "fast",
+                        "-crf", "16", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", str(dst)],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"ffmpeg hold failed: {r.stderr.strip()[-300:]}")
+    return dst
+
+
 def encode_for_upload(src: Path, dst: Path, max_bytes: int, work: Path) -> int:
     """H.264/AAC 1280x720, two-pass at a bitrate the length allows; re-encoded lower while it's over. Its bytes."""
     seconds = min(media_seconds(src), MAX_SECONDS)
@@ -247,7 +268,8 @@ def fulfil_video(spec: dict, out: Path) -> dict:
         return {"ok": False, "error": f"spike-animate film made no {film.name}; work kept in {work}"}
     mp4 = work / f"film-{seed}.mp4"
     try:
-        size = encode_for_upload(film, mp4, VIDEO_MAX_BYTES, work)
+        src = hold_to_length(film, work / "held.mp4", float(s["seconds"]))
+        size = encode_for_upload(src, mp4, VIDEO_MAX_BYTES, work)
     except (RuntimeError, ValueError) as e:
         return {"ok": False, "error": str(e)}
     engines = licenses_used(load_story(story_file))

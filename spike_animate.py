@@ -1990,7 +1990,10 @@ def score(story: Story, keys: Keys, checks: dict, total: float) -> Path | None:
     sdir.mkdir(exist_ok=True)
     seeds = [m.take] if m.take is not None else list(range(1, m.takes + 1))
     bpm = score_bpm(shot_seconds()) if story.pace != "voice" else min(140, max(70, score_bpm(total / len(story.shots))))
-    spec = {"out": str(sdir), "duration": round(total + 1.2, 2), "bpm": bpm, "key": m.key,
+    # A film for sale asks for more music than it needs: ACE-Step winds short pieces up seconds early
+    # (all 8 takes of the 2026-12-10 Robo Bakery ad went silent 3-4 s before their length), and the
+    # mix trims the spare. Personal films keep their old length so their chosen takes never re-render.
+    spec = {"out": str(sdir), "duration": round(total + (4.0 if story.commercial else 1.2), 2), "bpm": bpm, "key": m.key,
             "caption": m.caption, "structure": m.structure, "seeds": seeds}
     takes = [sdir / f"take-s{s}.wav" for s in seeds]
     k = key_for("score", spec)

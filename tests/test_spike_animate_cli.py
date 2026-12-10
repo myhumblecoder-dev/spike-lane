@@ -1223,3 +1223,15 @@ def test_pictures_are_drawn_with_a_capped_cache_from_a_saved_klein(env, tmp_path
     [edit] = [c for c in drawn if tool(c) == "mflux-generate-flux2-edit"]
     assert flag(edit["args"], "--model") == str(saved) and flag(edit["args"], "--base-model") == "flux2-klein-4b"
     assert "--quantize" not in edit["args"]
+
+
+def test_a_film_for_sale_asks_for_music_with_room_to_spare(env):
+    # ACE-Step winds short pieces up seconds early; an ad must not end its brand line in silence
+    film, _, log = env
+    st = film / "story.toml"
+    st.write_text("commercial = true\n" + st.read_text())
+    r = run(env, "music", "story.toml")
+    assert r.returncode == 0, r.stdout + r.stderr
+    gen = [c for c in calls(log, "python") if c["args"][0].endswith("score_gen.py")]
+    spec = json.loads(Path(gen[0]["args"][1]).read_text())
+    assert spec["duration"] == round(3 * 121 / 24 + 4.0, 2)

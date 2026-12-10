@@ -3,7 +3,9 @@ intensity arc, a hit at the story's peak, and a tempo that stays locked to the e
 usage: score_rank.py SPEC.json OUT.json TAKE.wav [TAKE.wav ...]
 SPEC: {"shot_len", "starts" (optional: each shot's start, for shots of different lengths), "total",
        "arc": [per-shot intensity], "hit": seconds, "bpm"}
-Writes OUT.json: [{"take", "score", "arc_r", "hit", "tempo", "shot_db"}], best first.
+Writes OUT.json: [{"take", "score", "arc_r", "hit", "tempo", "covers", "shot_db"}], best first.
+A take whose music stops before the film ends ranks below every take that plays to the end
+(`covers` = audible length / film length): ACE-Step often winds up seconds early on short pieces.
 Needs librosa (MMAudio's venv has it)."""
 import json
 import sys
@@ -30,11 +32,19 @@ for path in sys.argv[3:]:
     tempo = float(np.atleast_1d(librosa.beat.beat_track(onset_envelope=onset, sr=sr, hop_length=512,
                                                         start_bpm=bpm)[0])[0])
     locked = min(abs(tempo - m) for m in (bpm, bpm / 2, bpm * 2)) < 4
+    level = 20 * np.log10(rms + 1e-9)
+    loud = t[level > level.max() - 30]
+    total = bounds[-1][1]
+    covers = min(1.0, float(loud.max()) / total) if loud.size else 0.0
     score = arc_r + 0.05 * min(hit, 10) + (0.2 if locked else 0)
+    if covers < 0.97:   # silent before the end: below any take that plays through (scores live in about -1..1.7)
+        score -= 3 + 3 * (1 - covers)
     rows.append({"take": path, "score": round(score, 3), "arc_r": round(arc_r, 3), "hit": round(hit, 1),
-                 "tempo": round(tempo, 1), "shot_db": [round(float(d - db.max()), 1) for d in db]})
+                 "tempo": round(tempo, 1), "covers": round(covers, 3),
+                 "shot_db": [round(float(d - db.max()), 1) for d in db]})
 
 rows.sort(key=lambda r: r["score"], reverse=True)
 Path(sys.argv[2]).write_text(json.dumps(rows, indent=1))
 for r in rows:
-    print(f"{Path(r['take']).name:14} score {r['score']:5.2f}  arc r={r['arc_r']:+.2f}  hit {r['hit']:4.1f}x  tempo {r['tempo']:5.1f}")
+    print(f"{Path(r['take']).name:14} score {r['score']:5.2f}  arc r={r['arc_r']:+.2f}  hit {r['hit']:4.1f}x  "
+          f"tempo {r['tempo']:5.1f}  covers {r['covers']:.0%}")

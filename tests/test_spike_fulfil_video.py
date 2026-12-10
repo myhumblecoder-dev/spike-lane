@@ -234,3 +234,24 @@ def test_a_writer_that_keeps_inventing_contacts_fails_before_any_heavy_step(env)
     rc, res = run(env, {"brief": BRIEF, "seconds": 12, "seed": 9})
     assert rc == 1 and res["ok"] is False and "robo-bakery.bot" in res["error"]
     assert {c["cmd"] for c in calls(env)} == {"new"}
+
+
+def test_a_film_that_runs_short_holds_its_last_frame_up_to_the_asked_length(env):
+    env[1]["FAKE_FILM_SECONDS"] = "9"
+    rc, res = run(env, {"brief": BRIEF, "seconds": 12, "seed": 9})
+    assert rc == 0, res
+    with zipfile.ZipFile(res["files"][0]["path"]) as zf:
+        zf.extract("film-9.mp4", env[0] / "unzipped")
+    info = probe(env[0] / "unzipped" / "film-9.mp4")
+    assert abs(float(info["format"]["duration"]) - 12) < 0.3
+    assert {s["codec_type"] for s in info["streams"]} == {"video", "audio"}
+    assert "12.0 s" in res["summary"]
+
+
+def test_a_film_within_tolerance_is_left_alone(env):
+    env[1]["FAKE_FILM_SECONDS"] = "11"
+    rc, res = run(env, {"brief": BRIEF, "seconds": 12, "seed": 9})
+    assert rc == 0, res
+    with zipfile.ZipFile(res["files"][0]["path"]) as zf:
+        zf.extract("film-9.mp4", env[0] / "unzipped")
+    assert abs(float(probe(env[0] / "unzipped" / "film-9.mp4")["format"]["duration"]) - 11) < 0.3
