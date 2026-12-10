@@ -43,7 +43,13 @@ if os.environ.get("FAKE_FAIL") == cmd:
     print("the engine fell over", file=sys.stderr); sys.exit(1)
 if cmd == "new":
     os.makedirs(rest[0], exist_ok=True)
-    open(os.path.join(rest[0], "story.toml"), "w").write(sa.draft_to_toml(draft(), idea=rest[1]))
+    text = sa.draft_to_toml(draft(), idea=rest[1])
+    inv = os.path.join(os.path.dirname(os.environ["FAKE_LOG"]), "invent-left")
+    left = int(open(inv).read()) if os.path.exists(inv) else int(os.environ.get("FAKE_INVENT", "0"))
+    if left > 0:
+        text += "\\n# Order online at robo-bakery.bot or call 555-123-4567\\n"
+        open(inv, "w").write(str(left - 1))
+    open(os.path.join(rest[0], "story.toml"), "w").write(text)
 elif cmd == "film":
     story = sa.load_story(rest[0])
     out = story.root / "film" / (story.slug + ".mp4")
@@ -193,3 +199,38 @@ def test_a_pipeline_failure_is_reported_not_raised(env):
     assert rc == 1 and res["ok"] is False and "board" in res["error"]
     assert "film" not in [c["cmd"] for c in calls(env)]
     assert not list((env[0] / "deliver").glob("*.zip"))
+
+
+
+@pytest.mark.parametrize("text,found", [
+    ('sub = "Order online at robo-bakery.bot"', ["robo-bakery.bot"]),
+    ('line = "Visit https://example.com/deals today"', ["https://example.com/deals"]),
+    ('line = "Mail hello@bakery.shop"', ["hello@bakery.shop"]),
+    ('line = "Call (555) 123-4567 now"', ["(555) 123-4567"]),
+    ('sub = "Fresh from the circuit \u2014 Robo Bakery."', []),
+    ('look = "robot.png"\nversion = 2.2\nseconds = 1.5', []),
+])
+def test_invented_contacts_finds_addresses_the_brief_never_gave(text, found):
+    assert sf.invented_contacts(text, "a robot bakery ad") == found
+
+
+def test_contacts_the_buyer_gave_are_allowed():
+    brief = "Ad for Robo Bakery, end card says order at robo-bakery.bot"
+    assert sf.invented_contacts('sub = "Order at Robo-Bakery.bot"', brief) == []
+
+
+def test_a_draft_with_invented_contacts_is_redrafted(env):
+    env[1]["FAKE_INVENT"] = "1"
+    rc, res = run(env, {"brief": BRIEF, "seconds": 12, "seed": 9})
+    assert rc == 0 and res["ok"], res
+    cs = [c["cmd"] for c in calls(env)]
+    assert cs[:2] == ["new", "new"] and cs.count("film") == 1
+    film_story = [c for c in calls(env) if c["cmd"] == "film"][0]["story"]
+    assert "robo-bakery.bot" not in film_story
+
+
+def test_a_writer_that_keeps_inventing_contacts_fails_before_any_heavy_step(env):
+    env[1]["FAKE_INVENT"] = "9"
+    rc, res = run(env, {"brief": BRIEF, "seconds": 12, "seed": 9})
+    assert rc == 1 and res["ok"] is False and "robo-bakery.bot" in res["error"]
+    assert {c["cmd"] for c in calls(env)} == {"new"}

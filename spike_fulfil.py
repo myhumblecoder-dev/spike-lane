@@ -142,6 +142,28 @@ def _video_spec(spec: dict) -> dict:
     return out
 
 
+_CONTACT = re.compile(
+    r"https?://[^\s\"']+"
+    r"|[\w.+-]+@[\w-]+(?:\.[\w-]+)+"
+    r"|\b[\w-]+(?:\.[\w-]+)*\.(?:com|net|org|io|ai|app|bot|co|dev|shop|store|xyz|me|tv|us|uk|info|biz|site|online)\b"
+    r"|\(?\b\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}\b", re.I)
+DRAFT_TRIES = 3
+
+
+def invented_contacts(story_toml: str, brief: str) -> list[str]:
+    """Web addresses, emails and phone numbers in the draft that the buyer's brief never gave.
+
+    The local writer happily ends an ad on "Order online at robo-bakery.bot" (live, 2026-12-10).
+    A client ad pointing at a made-up address is a defect, so these are found, not trusted."""
+    given = brief.lower()
+    out: list[str] = []
+    for m in _CONTACT.finditer(story_toml):
+        hit = m.group(0).rstrip(".,;:")
+        if hit.lower() not in given and hit not in out:
+            out.append(hit)
+    return out
+
+
 def for_sale(story_toml: str, seed: int) -> str:
     """The drafted story made commercial (only commercially licensed engines) with the gig's seed."""
     head, sep, tables = story_toml.partition("\n[")
@@ -197,10 +219,20 @@ def fulfil_video(spec: dict, out: Path) -> dict:
     n = shots_for(s["seconds"])
     flags = ([] if s["voiceover"] else ["--no-narrator", "--no-dialogue"]) + ([] if s["music"] else ["--no-music"])
     notes = (f"This is a {s['seconds']}-second ad film for a client, made for sale: {n} short shots, "
-             "upbeat and clear, ending on the product or the brand line.")
-    err = step("new", folder, s["brief"], "--shots", n, "--notes", notes, *flags)
-    if err:
-        return {"ok": False, "error": err}
+             "upbeat and clear, ending on the product or the brand line. Never invent a web address, "
+             "email, phone number, price or offer that the idea does not give.")
+    for _ in range(DRAFT_TRIES):
+        shutil.rmtree(folder, ignore_errors=True)
+        err = step("new", folder, s["brief"], "--shots", n, "--notes", notes, *flags)
+        if err:
+            return {"ok": False, "error": err}
+        invented = invented_contacts(story_file.read_text(), s["brief"])
+        if not invented:
+            break
+        print(f"draft invented {invented}; redrafting", file=sys.stderr)
+    else:
+        return {"ok": False, "error": f"the writer kept inventing contact details not in the brief: "
+                                      f"{', '.join(invented)}; work kept in {work}"}
     story_file.write_text(for_sale(story_file.read_text(), seed))
     story = load_story(story_file)
     for name in [*story.characters, *story.places]:
