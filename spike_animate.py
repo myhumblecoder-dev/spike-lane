@@ -198,6 +198,7 @@ class Story:
     captions: bool = True                                       # burn the narration (or each shot's caption) in
     end_card: EndCard | None = None
     grade: Grade = field(default_factory=Grade)
+    commercial: bool = False                                    # made for sale: only commercially licensed engines
     quality: str = "sd"                                         # "hd": animate at 1280x704 (2-5 min a clip)
 
     @property
@@ -358,7 +359,7 @@ def load_story(path: Path) -> Story:
     quality = d.get("quality", "sd")
     if quality not in VIDEO_DIMS:
         raise StoryError(f"quality must be one of {', '.join(VIDEO_DIMS)}, not '{quality}'")
-    return Story(quality=quality, grade=grade, pace=pace, captions=bool(d.get("captions", True)), end_card=end_card, levels=Levels(**lv), lighting=d.get("lighting", ""), places=places, angles=angles, look_seeds=look_seeds, path=path, title=_need(d, "title", "the story"), seed=seed, look=_need(d, "look", "the story"),
+    return Story(commercial=bool(d.get("commercial", False)), quality=quality, grade=grade, pace=pace, captions=bool(d.get("captions", True)), end_card=end_card, levels=Levels(**lv), lighting=d.get("lighting", ""), places=places, angles=angles, look_seeds=look_seeds, path=path, title=_need(d, "title", "the story"), seed=seed, look=_need(d, "look", "the story"),
                  still_style=_need(d, "still_style", "the story"), characters=characters,
                  shots=shots, narrator=narrator, music=music, voices=voices, dialogue_mode=mode,
                  sfx_negative=sound.get("negative", Story.sfx_negative), sfx_db=float(sound.get("db", -4.0)))
@@ -716,6 +717,50 @@ def _venv(var: str, default: str, exe: str = "python") -> str:
 
 def _say(msg: str) -> None:
     print(msg, flush=True)
+
+
+@dataclass(frozen=True)
+class EngineLicense:
+    """The license of an engine's weights, as published upstream (checked 2026-12-09)."""
+    license: str
+    commercial: bool
+    weights: str
+
+
+# Every engine heavy() runs. A film made for sale (`commercial = true`) may only run engines
+# whose weights allow commercial use; the deliverable lists what it was made with.
+ENGINE_LICENSES = {
+    "image": EngineLicense("apache-2.0", True, "Z-Image-Turbo (Tongyi-MAI); FLUX.2-klein-4B (black-forest-labs)"),
+    "video": EngineLicense("apache-2.0", True, "Wan2.2-TI2V-5B (FastMetal-5B-QAD); TAEHV decoder (MIT)"),
+    "upscale": EngineLicense("bsd-3-clause", True, "Real-ESRGAN realesr-general-x4v3"),
+    "sfx": EngineLicense("cc-by-nc-4.0", False, "MMAudio large_44k_v2"),
+    "voice": EngineLicense("apache-2.0", True, "Qwen3-TTS-12Hz-1.7B VoiceDesign/Base; MOSS-TTSD-v1.0; "
+                           "parakeet-tdt-0.6b-v3 (cc-by-4.0) only checks speech, never in the output"),
+    "music": EngineLicense("mit", True, "ACE-Step 1.5 turbo"),
+}
+
+
+def require_engine(story: Story, name: str) -> None:
+    """Refuse an engine a commercial film may not use."""
+    lic = ENGINE_LICENSES[name]
+    if story.commercial and not lic.commercial:
+        raise StageError(f"{name} engine is non-commercial ({lic.license}: {lic.weights}); "
+                         "a commercial film cannot use it")
+
+
+def licenses_used(story: Story) -> list[dict]:
+    """The engines this film runs and their licenses, for the deliverable's record."""
+    names = ["image", "video"]
+    if story.quality == "sd":
+        names.append("upscale")
+    if not story.commercial:
+        names.append("sfx")
+    if story.narrator or story.voices or any(s.dialogue for s in story.shots):
+        names.append("voice")
+    if story.music:
+        names.append("music")
+    return [{"engine": n, "license": ENGINE_LICENSES[n].license, "commercial": ENGINE_LICENSES[n].commercial,
+             "weights": ENGINE_LICENSES[n].weights} for n in names]
 
 
 def heavy(name: str, cmd: list, log: Path, cwd: Path | None = None) -> None:
@@ -1705,6 +1750,14 @@ def sfx_key(story: Story, shot: Shot) -> str | None:
 
 def sound_shot(story: Story, shot: Shot, keys: Keys) -> Path:
     clip, out = shot_path(story, shot), sfx_path(story, shot)
+    if story.commercial:   # MMAudio's weights are CC-BY-NC: a film for sale gets a silent effects bed
+        k = key_for("sfx-silent", round(shot_len(story, shot), 6))
+        if keys.stale(out, k):
+            out.parent.mkdir(parents=True, exist_ok=True)
+            ffmpeg("-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-t", f"{shot_len(story, shot):.6f}", out)
+            keys.record(out, k)
+        return out
+    require_engine(story, "sfx")
     k = sfx_key(story, shot)
     if keys.stale(out, k):
         _say(f"effects {shot.id} …")

@@ -120,7 +120,8 @@ def test_voice_lines_in_film_order(tmp_path):
 def test_a_scene_recording_is_cut_at_its_longest_pauses():
     silences = [(1.9, 2.4), (3.0, 3.1), (5.0, 5.8), (8.0, 8.3)]   # (start, end) seconds
     cuts = sa.split_at_silences(silences, total=10.0, n=3)
-    assert cuts == pytest.approx([(0.0, 2.15), (2.15, 5.4), (5.4, 10.0)])
+    assert [len(c) for c in cuts] == [2, 2, 2]   # pytest >= 9.2 refuses nested approx: compare flat
+    assert [t for c in cuts for t in c] == pytest.approx([0.0, 2.15, 2.15, 5.4, 5.4, 10.0])
 
 
 def test_too_few_pauses_is_an_error():
