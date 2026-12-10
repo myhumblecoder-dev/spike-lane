@@ -187,6 +187,22 @@ It runs at login as a LaunchAgent (`~/Library/LaunchAgents/ai.spike.studio.plist
 The token lives in `~/.config/spike-studio/token`; delete it and restart to issue a new one.
 It listens on loopback only, so the home network can't reach it; devices on your tailnet reach it through `tailscale serve`.
 
+## spike-fulfil: one gig deliverable, one JSON line
+
+What the BotGuild gig runner calls. It makes the deliverable in the lane and prints one JSON result
+(`{ok, files:[{path,mime,bytes,seed}], engines, summary, machine_minutes}`); exit 0 ok, 1 the work failed, 2 a bad spec.
+
+```bash
+spike-fulfil image --spec spec.json --out DIR   # {"prompt", "n": 1-4, "seed"?, "width"?, "height"?}
+spike-fulfil video --spec spec.json --out DIR   # {"brief", "seconds": 6-20, "seed"?, "aspect": "16:9", "voiceover"?, "music"?}
+```
+`video` is a headless ad film: `spike-animate new` drafts it with the local writer (`--shots` from the
+length), the story is set `commercial = true` (no MMAudio) and the gig's seed, then `look` for every
+character and place, `board` and `film` run with no approvals. The film is cut to 20 s at most, encoded
+two-pass H.264/AAC 1280×720 to ≤ 9.5 MB (checked with ffprobe, re-encoded lower if over) and zipped with a
+`LICENSES.txt` as `DIR/film-<seed>.zip` (BotGuild takes zips, not video, up to 10 MB). Only 16:9 exists.
+`SPIKE_FULFIL_KEEP=1` keeps the film's work folder (`DIR/.work-film-<seed>/`); a failed job always keeps it.
+
 ## License
 
 MIT — see [LICENSE](LICENSE). This covers the code here only: the models it runs are downloaded separately under their own licenses (MMAudio's weights are non-commercial, CC-BY-NC).
