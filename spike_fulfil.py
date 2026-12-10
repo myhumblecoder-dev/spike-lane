@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import random
 import re
@@ -31,7 +32,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from spike_animate import ENGINE_LICENSES, licenses_used, load_story, media_seconds  # noqa: E402
+from spike_animate import (ENGINE_LICENSES, licenses_used, load_story, media_seconds,  # noqa: E402
+                           StoryError, shot_len, shot_seconds)
 
 UPLOAD_LIMIT = 10 * 1024 * 1024   # BotGuild's per-file upload limit
 MAX_VARIANTS = 4
@@ -171,25 +173,54 @@ def for_sale(story_toml: str, seed: int) -> str:
     return f"{head}\ncommercial = true\nseed = {seed}\n{sep}{tables}"
 
 
-SHORT_TOLERANCE = 0.85   # a film under 85% of the asked length is held to length
+MAX_SHOT = math.floor(shot_seconds() * 1000) / 1000   # the longest clip the video model makes
+HOLD_MAX = 5.0                         # spike-animate's limit on an end card's hold
+LENGTH_SLACK = 0.3
 
 
-def hold_to_length(src: Path, dst: Path, target: float) -> Path:
-    """A film that came out short, its last frame (the brand line) held to `target` seconds while its
-    sound fades out. The voice paces each shot, so a terse script runs short of the buyer's length."""
-    have = media_seconds(src)
-    if have >= target * SHORT_TOLERANCE:
-        return src
-    fade = min(0.8, have / 4)
-    r = subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(src), "-filter_complex",
-                        f"[0:v]tpad=stop_mode=clone:stop_duration={target - have:.3f}[v];"
-                        f"[0:a]afade=t=out:st={have - fade:.3f}:d={fade:.3f},apad=whole_dur={target:.3f}[a]",
-                        "-map", "[v]", "-map", "[a]", "-t", f"{target:.3f}", "-c:v", "libx264", "-preset", "fast",
-                        "-crf", "16", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", str(dst)],
-                       capture_output=True, text=True)
-    if r.returncode != 0:
-        raise RuntimeError(f"ffmpeg hold failed: {r.stderr.strip()[-300:]}")
-    return dst
+def plan_length(lens: list[float], hold: float, target: float) -> tuple[list[float], float]:
+    """Shot lengths and end-card hold that bring a voice-paced film up to `target` seconds.
+
+    Voice pacing cuts each shot a breath after its lines, so a terse script runs short (a 15 s ask
+    came out 10.7 s, 2026-12-10). The missing time goes to the shots evenly — the animation plays
+    longer, never shorter than its lines — up to the clip limit; what is left holds the end card,
+    which the score covers. Nothing is padded with a frozen, silent frame."""
+    secs = [min(MAX_SHOT, math.floor(x * 1000 + 1e-6) / 1000) for x in lens]
+    missing = target - sum(secs) - hold
+    if missing <= LENGTH_SLACK:
+        return secs, hold
+    while missing > 1e-6:
+        open_ = [i for i, x in enumerate(secs) if x < MAX_SHOT - 1e-6]
+        if not open_:
+            break
+        share = missing / len(open_)
+        for i in open_:
+            add = min(share, MAX_SHOT - secs[i])
+            secs[i] = min(MAX_SHOT, math.floor((secs[i] + add) * 1000 + 1e-6) / 1000)
+            missing -= add
+    return secs, round(min(HOLD_MAX, hold + max(0.0, missing)), 3)
+
+
+def with_lengths(story_toml: str, secs: list[float], hold: float | None) -> str:
+    """story.toml with each [[shot]]'s `seconds` and the [end_card]'s `hold` set."""
+    out, section, k = [], None, 0
+    for line in story_toml.splitlines():
+        head = line.strip()
+        if head.startswith("["):
+            section = head
+            out.append(line)
+            if head == "[[shot]]":
+                out.append(f"seconds = {secs[k]}")
+                k += 1
+            elif head == "[end_card]" and hold is not None:
+                out.append(f"hold = {hold}")
+            continue
+        if section == "[[shot]]" and re.match(r"seconds\s*=", head):
+            continue
+        if section == "[end_card]" and hold is not None and re.match(r"hold\s*=", head):
+            continue
+        out.append(line)
+    return "\n".join(out) + "\n"
 
 
 def encode_for_upload(src: Path, dst: Path, max_bytes: int, work: Path) -> int:
@@ -260,7 +291,18 @@ def fulfil_video(spec: dict, out: Path) -> dict:
         err = step("look", story_file, name)
         if err:
             return {"ok": False, "error": err}
-    err = step("board", story_file) or step("film", story_file)
+    err = step("board", story_file) or step("voices", story_file)
+    if err:
+        return {"ok": False, "error": err}
+    try:
+        story = load_story(story_file)            # lines recorded: each shot now knows its length
+        secs, hold = plan_length([shot_len(story, sh) for sh in story.shots],
+                                 story.end_card.hold if story.end_card else 0.0, float(s["seconds"]))
+        story_file.write_text(with_lengths(story_file.read_text(), secs, hold if story.end_card else None))
+        story = load_story(story_file)
+    except StoryError as e:
+        return {"ok": False, "error": f"could not set the film's length: {e}; work kept in {work}"}
+    err = step("film", story_file)
     if err:
         return {"ok": False, "error": err}
     film = story.root / "film" / f"{story.slug}.mp4"
@@ -268,8 +310,7 @@ def fulfil_video(spec: dict, out: Path) -> dict:
         return {"ok": False, "error": f"spike-animate film made no {film.name}; work kept in {work}"}
     mp4 = work / f"film-{seed}.mp4"
     try:
-        src = hold_to_length(film, work / "held.mp4", float(s["seconds"]))
-        size = encode_for_upload(src, mp4, VIDEO_MAX_BYTES, work)
+        size = encode_for_upload(film, mp4, VIDEO_MAX_BYTES, work)
     except (RuntimeError, ValueError) as e:
         return {"ok": False, "error": str(e)}
     engines = licenses_used(load_story(story_file))

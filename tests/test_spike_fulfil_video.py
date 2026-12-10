@@ -137,7 +137,7 @@ def test_runs_new_then_looks_then_board_then_film_headless(env):
     rc, res = run(env, {"brief": BRIEF, "seconds": 12, "seed": 5})
     assert rc == 0, res
     cs = calls(env)
-    assert [c["cmd"] for c in cs] == ["new", "look", "look", "board", "film"]
+    assert [c["cmd"] for c in cs] == ["new", "look", "look", "board", "voices", "film"]
     new = cs[0]["args"]
     assert new[1] == BRIEF and new[new.index("--shots") + 1] == str(sf.shots_for(12))
     assert not {"--no-narrator", "--no-dialogue", "--no-music"} & set(new)
@@ -236,22 +236,37 @@ def test_a_writer_that_keeps_inventing_contacts_fails_before_any_heavy_step(env)
     assert {c["cmd"] for c in calls(env)} == {"new"}
 
 
-def test_a_film_that_runs_short_holds_its_last_frame_up_to_the_asked_length(env):
-    env[1]["FAKE_FILM_SECONDS"] = "9"
-    rc, res = run(env, {"brief": BRIEF, "seconds": 12, "seed": 9})
-    assert rc == 0, res
-    with zipfile.ZipFile(res["files"][0]["path"]) as zf:
-        zf.extract("film-9.mp4", env[0] / "unzipped")
-    info = probe(env[0] / "unzipped" / "film-9.mp4")
-    assert abs(float(info["format"]["duration"]) - 12) < 0.3
-    assert {s["codec_type"] for s in info["streams"]} == {"video", "audio"}
-    assert "12.0 s" in res["summary"]
+# ---- reaching the asked length (2026-12-10: voice pacing made a 15 s ad 10.7 s) --------------
+
+def test_plan_length_spreads_the_missing_time_over_the_shots_then_the_end_card():
+    secs, hold = sf.plan_length([2.04, 2.04, 2.04, 3.04], hold=1.5, target=15.0)
+    assert hold == 1.5 and sum(secs) + hold == pytest.approx(15.0, abs=0.05)
+    assert all(b >= a for a, b in zip([2.04, 2.04, 2.04, 3.04], secs))   # never shorter than its lines
+    assert max(secs) - min(secs) < 1.01                                   # spread, not dumped on one shot
 
 
-def test_a_film_within_tolerance_is_left_alone(env):
-    env[1]["FAKE_FILM_SECONDS"] = "11"
-    rc, res = run(env, {"brief": BRIEF, "seconds": 12, "seed": 9})
+def test_plan_length_caps_shots_at_the_clip_limit_and_puts_the_rest_on_the_hold():
+    secs, hold = sf.plan_length([2.04, 2.04], hold=1.5, target=15.0)
+    assert secs == [sf.MAX_SHOT, sf.MAX_SHOT] and hold == pytest.approx(min(5.0, 15.0 - 2 * sf.MAX_SHOT))
+
+
+def test_plan_length_leaves_a_film_that_is_long_enough_alone():
+    assert sf.plan_length([5.04, 5.04, 3.0], hold=1.5, target=14.0) == ([5.04, 5.04, 3.0], 1.5)
+
+
+def test_with_lengths_writes_each_shot_its_seconds_and_the_end_card_its_hold():
+    toml = '[end_card]\ntext = "Hi"\nhold = 1.5\n\n[[shot]]\nid = "a"\n\n[[shot]]\nid = "b"\nseconds = 2.0\n'
+    out = sf.with_lengths(toml, [3.5, 4.25], 2.0)
+    assert out.count("seconds =") == 2 and "seconds = 3.5" in out and "seconds = 4.25" in out
+    assert "hold = 2.0" in out and "hold = 1.5" not in out
+
+
+def test_voices_are_recorded_before_the_film_and_the_film_gets_its_lengths(env):
+    rc, res = run(env, {"brief": BRIEF, "seconds": 20, "seed": 9})
     assert rc == 0, res
-    with zipfile.ZipFile(res["files"][0]["path"]) as zf:
-        zf.extract("film-9.mp4", env[0] / "unzipped")
-    assert abs(float(probe(env[0] / "unzipped" / "film-9.mp4")["format"]["duration"]) - 11) < 0.3
+    cmds = [c["cmd"] for c in calls(env)]
+    assert cmds.index("voices") < cmds.index("film")
+    story = [c for c in calls(env) if c["cmd"] == "film"][0]["story"]
+    # 3 shots (this draft has no end card) can't reach 20 s: every shot runs as long as a clip can
+    assert story.count(f"seconds = {sf.MAX_SHOT}") == 3
+
