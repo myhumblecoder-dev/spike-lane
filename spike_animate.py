@@ -737,6 +737,9 @@ ENGINE_LICENSES = {
     "voice": EngineLicense("apache-2.0", True, "Qwen3-TTS-12Hz-1.7B VoiceDesign/Base; MOSS-TTSD-v1.0; "
                            "parakeet-tdt-0.6b-v3 (cc-by-4.0) only checks speech, never in the output"),
     "music": EngineLicense("mit", True, "ACE-Step 1.5 turbo"),
+    # spike-fulfil code: writes the code deliverable. Gemma 4 ships under Apache-2.0 (the license
+    # embedded in the Ollama model, `ollama show gemma4:26b --license`, checked 2026-12-17).
+    "coder": EngineLicense("apache-2.0", True, "Gemma 4 26B (gemma4:26b, Google) via local Ollama"),
 }
 
 

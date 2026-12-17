@@ -1,0 +1,551 @@
+"""spike-fulfil code: a buyer's small code brief becomes a folder of source + passing tests, written
+only by the local model (gemma4:26b). Generated code runs only under sandbox-exec. Epic 14.
+
+Only the model is scripted (it is I/O); sandbox-exec, pytest and node run for real."""
+from __future__ import annotations
+
+import http.server
+import json
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+import fulfil_code as fc  # noqa: E402
+
+FULFIL = ROOT / "bin" / "spike-fulfil"
+
+# --- fixtures: what a well-behaved model would write ----------------------------------------
+
+PLAN = {
+    "module": "wordfreq",
+    "summary": "Count word frequencies in text and list the most common words.",
+    "api": ["count_words(text: str) -> dict[str, int]", "top_words(text: str, n: int) -> list[tuple[str, int]]"],
+    "tests": [
+        {"name": "test_counts_are_case_insensitive", "criterion": "words are counted case-insensitively"},
+        {"name": "test_punctuation_is_ignored", "criterion": "punctuation is not part of a word"},
+        {"name": "test_top_words_orders_by_count_then_word", "criterion": "top words by count, ties by word"},
+        {"name": "test_empty_text_has_no_words", "criterion": "empty text counts nothing"},
+    ],
+}
+
+GOOD_IMPL = '''"""Word frequencies."""
+import re
+
+
+def count_words(text: str) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for w in re.findall(r"[a-z']+", text.lower()):
+        counts[w] = counts.get(w, 0) + 1
+    return counts
+
+
+def top_words(text: str, n: int) -> list[tuple[str, int]]:
+    return sorted(count_words(text).items(), key=lambda kv: (-kv[1], kv[0]))[:n]
+'''
+
+BUGGY_IMPL = GOOD_IMPL.replace("text.lower()", "text").replace("[a-z']+", "[A-Za-z']+")
+
+GOOD_TESTS = '''from wordfreq import count_words, top_words
+
+
+def test_counts_are_case_insensitive():
+    assert count_words("The the THE") == {"the": 3}
+
+
+def test_punctuation_is_ignored():
+    assert count_words("hi, hi!") == {"hi": 2}
+
+
+def test_top_words_orders_by_count_then_word():
+    assert top_words("b a b c a b", 2) == [("b", 3), ("a", 2)]
+
+
+def test_empty_text_has_no_words():
+    assert count_words("") == {}
+'''
+
+# Non-trivial on paper, but every test passes against a stub that raises: worthless.
+STUB_PASSING_TESTS = '''import pytest
+import wordfreq
+
+
+def test_a():
+    with pytest.raises(Exception):
+        wordfreq.count_words(None)
+
+
+def test_b():
+    with pytest.raises(Exception):
+        wordfreq.top_words(None, 1)
+
+
+def test_c():
+    with pytest.raises(Exception):
+        wordfreq.count_words(3)
+
+
+def test_d():
+    with pytest.raises(Exception):
+        wordfreq.top_words(3, "x")
+'''
+
+README = "# wordfreq\n\nCounts words.\n\n## Usage\n\n```python\nfrom wordfreq import count_words\n```\n\n" \
+         "## Tests\n\n```bash\npython3 -m pytest -q\n```\n"
+
+TS_PLAN = {**PLAN, "api": ["countWords(text: string): Record<string, number>",
+                           "topWords(text: string, n: number): [string, number][]"],
+           "tests": [{"name": n, "criterion": c} for n, c in [
+               ("counts are case-insensitive", "case-insensitive"), ("punctuation is ignored", "punctuation"),
+               ("top words order by count then word", "ordering"), ("empty text has no words", "empty")]]}
+
+TS_IMPL = '''export function countWords(text: string): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const w of text.toLowerCase().match(/[a-z']+/g) ?? []) counts[w] = (counts[w] ?? 0) + 1;
+  return counts;
+}
+
+export function topWords(text: string, n: number): [string, number][] {
+  return Object.entries(countWords(text))
+    .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))
+    .slice(0, n);
+}
+'''
+
+TS_TESTS = '''import { test } from "node:test";
+import assert from "node:assert/strict";
+import { countWords, topWords } from "./wordfreq.ts";
+
+test("counts are case-insensitive", () => {
+  assert.deepEqual(countWords("The the THE"), { the: 3 });
+});
+
+test("punctuation is ignored", () => {
+  assert.deepEqual(countWords("hi, hi!"), { hi: 2 });
+});
+
+test("top words order by count then word", () => {
+  assert.deepEqual(topWords("b a b c a b", 2), [["b", 3], ["a", 2]]);
+});
+
+test("empty text has no words", () => {
+  assert.deepEqual(countWords(""), {});
+});
+'''
+
+SPEC = {"brief": "A small Python library that counts word frequencies in text and lists the top words.",
+        "language": "python", "acceptance": ["case-insensitive", "punctuation ignored", "top words ordered",
+                                             "empty text"]}
+
+
+class Scripted:
+    """The model, scripted: replies in order; records every prompt it was sent."""
+
+    def __init__(self, *replies: dict):
+        self.replies = list(replies)
+        self.prompts: list[str] = []
+
+    def __call__(self, prompt: str, schema: dict) -> dict:
+        self.prompts.append(prompt)
+        assert self.replies, f"the pipeline asked the model more than scripted; last prompt: {prompt[:300]}"
+        return self.replies.pop(0)
+
+
+def files(**kw) -> dict:
+    return {"content": kw["content"]}
+
+
+@pytest.fixture
+def dirs():
+    d = fc.make_run_dirs()
+    yield d
+    import shutil
+    shutil.rmtree(d.root, ignore_errors=True)
+
+
+@pytest.fixture(autouse=True)
+def private_lane(tmp_path, monkeypatch):
+    monkeypatch.setenv("SPIKE_LANE_DIR", str(tmp_path / "lane"))
+    monkeypatch.delenv("SPIKE_LANE_HOLDER", raising=False)
+
+
+def py(dirs, code: str, timeout: float = 30):
+    (dirs.work / "probe.py").write_text(code)
+    return fc.run_sandboxed([sys.executable, "probe.py"], dirs, timeout=timeout)
+
+
+# --- the sandbox: generated code may not read secrets, write outside, or reach the network ---
+
+def test_sandboxed_code_cannot_read_a_planted_secret(dirs, tmp_path):
+    secret = tmp_path / "secrets" / "token.txt"
+    secret.parent.mkdir()
+    secret.write_text("sk-planted-secret")
+    r = py(dirs, f"print(open({str(secret)!r}).read())")
+    assert r.rc != 0 and "sk-planted-secret" not in r.out
+    assert "Operation not permitted" in r.out
+
+
+def test_sandboxed_code_cannot_read_the_home_folder(dirs):
+    home = Path.home()
+    for target in (home, home / ".ssh", home / ".openclaw", home / ".claude", home / "Projects",
+                   home / "Library" / "Keychains"):
+        r = py(dirs, f"import os; print(sorted(os.listdir({str(target)!r})))")
+        assert r.rc != 0, f"listed {target}: {r.out[-300:]}"
+    if (home / ".gitconfig").exists():
+        r = py(dirs, f"print(open({str(home / '.gitconfig')!r}).read())")
+        assert r.rc != 0 and "Operation not permitted" in r.out
+
+
+def test_sandboxed_code_cannot_write_outside_its_folder(dirs, tmp_path):
+    escape = tmp_path / "escape.txt"
+    r = py(dirs, f"open({str(escape)!r}, 'w').write('out')")
+    assert r.rc != 0 and not escape.exists()
+    r = py(dirs, "open('inside.txt', 'w').write('in'); import tempfile; tempfile.NamedTemporaryFile().write(b'x')")
+    assert r.rc == 0, r.out
+    assert (dirs.work / "inside.txt").read_text() == "in"
+
+
+def test_sandboxed_code_cannot_open_a_socket(dirs):
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    srv.settimeout(0.5)
+    port = srv.getsockname()[1]
+    try:
+        r = py(dirs, f"import socket; socket.create_connection(('127.0.0.1', {port}), timeout=3); print('CONN' + 'ECTED')")
+        assert r.rc != 0 and "CONNECTED" not in r.out
+        with pytest.raises(socket.timeout):
+            srv.accept()                                   # nothing ever reached the listener
+        r = py(dirs, "import socket; socket.create_connection(('1.1.1.1', 80), timeout=3); print('CONN' + 'ECTED')")
+        assert r.rc != 0 and "CONNECTED" not in r.out
+    finally:
+        srv.close()
+
+
+def test_sandboxed_code_gets_a_scrubbed_environment(dirs, monkeypatch):
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_should_not_leak")
+    r = py(dirs, "import os, json; print(json.dumps(dict(os.environ)))")
+    assert r.rc == 0, r.out
+    env = json.loads(r.out.strip().splitlines()[-1])
+    assert "GITHUB_TOKEN" not in env and not any("TOKEN" in k or "KEY" in k for k in env)
+    assert env["HOME"] == str(dirs.work)
+    assert env["TMPDIR"].startswith(str(dirs.tmp))
+
+
+def test_a_runaway_is_killed_with_its_whole_process_group(dirs):
+    t0 = time.monotonic()
+    r = py(dirs, "import subprocess, sys, time\n"
+                 "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                 "open('child.pid', 'w').write(str(p.pid))\n"
+                 "time.sleep(60)\n", timeout=3)
+    assert r.timed_out and time.monotonic() - t0 < 20
+    pid = int((dirs.work / "child.pid").read_text())
+    time.sleep(0.3)
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+
+
+# --- running the tests, for real, in the sandbox ------------------------------------------------
+
+def write(dirs, **named):
+    for name, src in named.items():
+        (dirs.work / name.replace("__", ".")).write_text(src)
+
+
+def test_run_tests_counts_a_green_python_suite(dirs):
+    write(dirs, wordfreq__py=GOOD_IMPL, test_wordfreq__py=GOOD_TESTS)
+    r = fc.run_tests("python", dirs, "test_wordfreq.py")
+    assert (r.passed, r.failed, r.errors, r.collected) == (4, 0, 0, True), r.output
+
+
+def test_run_tests_reports_failures_and_collection_errors(dirs):
+    write(dirs, wordfreq__py=BUGGY_IMPL, test_wordfreq__py=GOOD_TESTS)
+    r = fc.run_tests("python", dirs, "test_wordfreq.py")
+    assert r.collected and r.failed == 1 and r.passed == 3
+    assert "test_counts_are_case_insensitive" in r.output
+    write(dirs, wordfreq__py="def count_words(:\n")
+    r = fc.run_tests("python", dirs, "test_wordfreq.py")
+    assert not r.collected and r.passed == 0
+
+
+def test_run_tests_runs_typescript_with_node_type_stripping(dirs):
+    write(dirs, wordfreq__ts=TS_IMPL, **{"wordfreq__test__ts": TS_TESTS})
+    r = fc.run_tests("typescript", dirs, "wordfreq.test.ts")
+    assert (r.passed, r.failed, r.collected) == (4, 0, True), r.output
+    write(dirs, wordfreq__ts=TS_IMPL.replace("toLowerCase()", "toString()"))
+    r = fc.run_tests("typescript", dirs, "wordfreq.test.ts")
+    assert (r.passed, r.failed, r.collected) == (3, 1, True), r.output
+
+
+# --- the test-quality gate (fails closed) --------------------------------------------------------
+
+def test_a_good_suite_passes_the_quality_gate():
+    assert fc.quality_problems("python", GOOD_TESTS, "wordfreq") == []
+    assert fc.quality_problems("typescript", TS_TESTS, "wordfreq") == []
+
+
+@pytest.mark.parametrize("bad, why", [
+    (GOOD_TESTS.replace('assert count_words("") == {}', "assert True"), "trivial"),
+    (GOOD_TESTS.replace('assert count_words("") == {}', "count_words('')"), "no assert"),
+    (GOOD_TESTS.replace('assert count_words("") == {}', "assert 1 == 1"), "constant compare"),
+    (GOOD_TESTS.split("def test_empty")[0], "three tests"),
+    (GOOD_TESTS.replace("from wordfreq import count_words, top_words",
+                        "def count_words(t): return {}\ndef top_words(t, n): return []"), "no import"),
+])
+def test_the_quality_gate_rejects_weak_python_suites(bad, why):
+    assert fc.quality_problems("python", bad, "wordfreq"), why
+
+
+def test_the_quality_gate_rejects_weak_typescript_suites():
+    trivial = TS_TESTS.replace('assert.deepEqual(countWords(""), {});', "assert.ok(true);")
+    assert fc.quality_problems("typescript", trivial, "wordfreq")
+    no_import = TS_TESTS.replace('import { countWords, topWords } from "./wordfreq.ts";', "")
+    assert fc.quality_problems("typescript", no_import, "wordfreq")
+    three = TS_TESTS.split('test("empty')[0]
+    assert fc.quality_problems("typescript", three, "wordfreq")
+
+
+def test_the_stub_keeps_the_api_but_does_nothing():
+    stub = fc.stub_source("python", GOOD_IMPL)
+    ns: dict = {}
+    exec(compile(stub, "stub.py", "exec"), ns)
+    assert callable(ns["count_words"]) and callable(ns["top_words"])
+    with pytest.raises(NotImplementedError):
+        ns["count_words"]("a b")
+    ts = fc.stub_source("typescript", TS_IMPL)
+    assert "export function countWords" in ts and "export function topWords" in ts and "toLowerCase" not in ts
+
+
+def test_red_check_requires_the_suite_to_fail_against_a_stub():
+    ok, run = fc.red_check("python", {"wordfreq.py": GOOD_IMPL, "test_wordfreq.py": GOOD_TESTS},
+                           "wordfreq.py", "test_wordfreq.py")
+    assert ok and run.failed == 4 and run.passed == 0
+    ok, run = fc.red_check("python", {"wordfreq.py": GOOD_IMPL, "test_wordfreq.py": STUB_PASSING_TESTS},
+                           "wordfreq.py", "test_wordfreq.py")
+    assert not ok and run.passed == 4
+    ok, _ = fc.red_check("typescript", {"wordfreq.ts": TS_IMPL, "wordfreq.test.ts": TS_TESTS},
+                         "wordfreq.ts", "wordfreq.test.ts")
+    assert ok
+
+
+# --- the pipeline, with the model scripted ----------------------------------------------------------
+
+def deliverable(res) -> Path:
+    assert res["ok"] is True, res
+    return Path(res["dir"])
+
+
+def test_a_python_brief_becomes_a_tested_folder(tmp_path):
+    model = Scripted(PLAN, files(content=GOOD_TESTS), files(content=GOOD_IMPL), files(content=README))
+    res = fc.fulfil_code(SPEC, tmp_path / "out", generate=model)
+    d = deliverable(res)
+    assert d.is_absolute() and d.parent == (tmp_path / "out").resolve()
+    assert sorted(res["files"]) == [".gitignore", "LICENSE", "README.md", "test_wordfreq.py", "wordfreq.py"]
+    assert sorted(str(p.relative_to(d)) for p in d.rglob("*")) == sorted(res["files"])   # nothing else
+    assert (d / "wordfreq.py").read_text() == GOOD_IMPL and (d / "test_wordfreq.py").read_text() == GOOD_TESTS
+    assert res["tests"] == "4 passed"
+    assert "the commissioning buyer" in (d / "LICENSE").read_text() and "MIT" in (d / "LICENSE").read_text()
+    assert "__pycache__" in (d / ".gitignore").read_text()
+    assert "pytest" in (d / "README.md").read_text()
+    assert res["summary"] and "\n" not in res["summary"]
+    assert res["engines"] == [{"engine": "coder", "license": "apache-2.0", "commercial": True,
+                               "weights": fc.ENGINE["weights"]}]
+    assert isinstance(res["machine_minutes"], float)
+    assert all(n in model.prompts[1] for n in [t["name"] for t in PLAN["tests"]])   # named tests asked for
+    assert SPEC["acceptance"][0] in model.prompts[0]
+
+
+def test_a_failing_implementation_is_repaired_and_the_tests_are_left_alone(tmp_path):
+    model = Scripted(PLAN, files(content=GOOD_TESTS), files(content=BUGGY_IMPL), files(content=GOOD_IMPL),
+                     files(content=README))
+    res = fc.fulfil_code(SPEC, tmp_path / "out", generate=model)
+    d = deliverable(res)
+    assert (d / "test_wordfreq.py").read_text() == GOOD_TESTS
+    assert res["repair_rounds"] == 1
+    assert "test_counts_are_case_insensitive" in model.prompts[3]      # the failure went back to the model
+    assert BUGGY_IMPL in model.prompts[3]
+
+
+def test_it_gives_up_after_four_repair_rounds(tmp_path):
+    model = Scripted(PLAN, files(content=GOOD_TESTS), *[files(content=BUGGY_IMPL)] * 5)
+    res = fc.fulfil_code(SPEC, tmp_path / "out", generate=model)
+    assert res["ok"] is False and "4 repair" in res["error"]
+    assert not model.replies
+
+
+def test_tests_that_do_not_parse_are_regenerated_once(tmp_path):
+    model = Scripted(PLAN, files(content="def test_x(:\n"), files(content=GOOD_IMPL), files(content=GOOD_TESTS),
+                     files(content=README))
+    res = fc.fulfil_code(SPEC, tmp_path / "out", generate=model)
+    assert deliverable(res) and res["tests"] == "4 passed"
+    model = Scripted(PLAN, files(content="def test_x(:\n"), files(content=GOOD_IMPL), files(content="def y(:\n"))
+    res = fc.fulfil_code(SPEC, tmp_path / "out2", generate=model)
+    assert res["ok"] is False and "parse" in res["error"]
+
+
+def test_a_suite_that_passes_against_a_stub_is_rejected(tmp_path):
+    model = Scripted(PLAN, files(content=STUB_PASSING_TESTS), files(content=GOOD_IMPL), files(content=README))
+    res = fc.fulfil_code(SPEC, tmp_path / "out", generate=model)
+    assert res["ok"] is False and "stub" in res["error"]
+    assert not (tmp_path / "out" / "wordfreq").exists()
+
+
+def test_a_trivial_suite_is_rejected(tmp_path):
+    weak = GOOD_TESTS.replace('assert count_words("") == {}', "assert True")
+    model = Scripted(PLAN, files(content=weak), files(content=GOOD_IMPL), files(content=README))
+    res = fc.fulfil_code(SPEC, tmp_path / "out", generate=model)
+    assert res["ok"] is False and "quality" in res["error"]
+
+
+def test_a_non_stdlib_import_is_sent_back_for_repair(tmp_path):
+    model = Scripted(PLAN, files(content=GOOD_TESTS), files(content="import requests\n" + GOOD_IMPL),
+                     files(content=GOOD_IMPL), files(content=README))
+    res = fc.fulfil_code(SPEC, tmp_path / "out", generate=model)
+    assert deliverable(res) and res["repair_rounds"] == 1
+    assert "requests" in model.prompts[3]
+
+
+def test_a_typescript_brief_becomes_a_tested_folder(tmp_path):
+    model = Scripted(TS_PLAN, files(content=TS_TESTS), files(content=TS_IMPL), files(content=README))
+    res = fc.fulfil_code({**SPEC, "language": "typescript"}, tmp_path / "out", generate=model)
+    d = deliverable(res)
+    assert sorted(res["files"]) == [".gitignore", "LICENSE", "README.md", "package.json",
+                                    "wordfreq.test.ts", "wordfreq.ts"]
+    assert res["tests"] == "4 passed"
+    assert json.loads((d / "package.json").read_text())["dependencies"] == {}
+
+
+@pytest.mark.parametrize("spec", [
+    {"language": "python"},
+    {"brief": "x", "language": "python"},
+    {"brief": "A word counter library for text", "language": "rust"},
+    {"brief": "A word counter library for text", "language": "python", "acceptance": "not a list"},
+    {"brief": "A word counter library for text", "language": "python", "name": "../escape"},
+])
+def test_bad_specs_are_refused(spec, tmp_path):
+    with pytest.raises(fc.SpecError):
+        fc.fulfil_code(spec, tmp_path / "out", generate=Scripted())
+
+
+# --- the model call itself -------------------------------------------------------------------------
+
+class FakeOllama(http.server.BaseHTTPRequestHandler):
+    replies: list = []
+    bodies: list = []
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        FakeOllama.bodies.append(body)
+        reply = FakeOllama.replies.pop(0)
+        text = json.dumps(reply) if "format" in body else f"```\n{reply['content']}```\n"   # files come back raw
+        out = json.dumps({"model": body["model"], "response": text, "done": True}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
+    def log_message(self, *a):
+        pass
+
+
+@pytest.fixture
+def fake_ollama(monkeypatch):
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeOllama)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    FakeOllama.replies, FakeOllama.bodies = [], []
+    host = f"http://127.0.0.1:{srv.server_address[1]}"
+    monkeypatch.setenv("OLLAMA_HOST", host)
+    yield host
+    srv.shutdown()
+
+
+def test_the_model_call_is_local_gemma_without_thinking(fake_ollama):
+    FakeOllama.replies = [{"content": "x = 1\n"}]
+    assert fc.ollama_generate("write x", {"type": "object"}) == {"content": "x = 1\n"}
+    body = FakeOllama.bodies[0]
+    assert body["model"] == "gemma4:26b" and body["think"] is False and body["stream"] is False
+    assert body["options"]["temperature"] <= 0.3 and body["format"] == {"type": "object"}
+
+
+class FakeOllamaText(FakeOllama):
+    """Answers a file request (no format) with raw text, as gemma does: a fenced block, then stop-token spam."""
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        FakeOllama.bodies.append(body)
+        text = FakeOllama.replies.pop(0)
+        out = json.dumps({"model": body["model"], "response": text, "done": True}).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
+
+def test_a_file_comes_back_as_raw_text_not_json_escaped(monkeypatch):
+    """JSON-escaped code made gemma write real newlines inside string literals (live, 2026-12-17)."""
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeOllamaText)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    monkeypatch.setenv("OLLAMA_HOST", f"http://127.0.0.1:{srv.server_address[1]}")
+    src = 'def f():\n    return "a\\nb"\n'
+    FakeOllama.replies, FakeOllama.bodies = [f"Here it is:\n```python\n{src}```\n<end_of_turn>\n<eos><eos>"], []
+    try:
+        reply = fc.ollama_generate("write f", None)
+    finally:
+        srv.shutdown()
+    assert "format" not in FakeOllama.bodies[0] and FakeOllama.bodies[0]["think"] is False
+    assert "<eos>" not in reply["content"] and "<end_of_turn>" not in reply["content"]
+    assert fc.extract_code(reply["content"]) == src
+    assert fc.extract_code("```markdown\n# Title\n\n```bash\nrun\n```\n```") == "# Title\n\n```bash\nrun\n```\n"
+
+
+def test_the_model_call_refuses_a_remote_host(monkeypatch):
+    monkeypatch.setenv("OLLAMA_HOST", "https://ollama.example.com")
+    with pytest.raises(RuntimeError, match="local"):
+        fc.ollama_generate("write x", {"type": "object"})
+
+
+# --- the CLI: one JSON line on stdout ----------------------------------------------------------------
+
+def cli(tmp_path, spec, env_extra=None):
+    spec_file = tmp_path / "spec.json"
+    spec_file.write_text(json.dumps(spec))
+    env = {**os.environ, "SPIKE_LANE_DIR": str(tmp_path / "lane"), **(env_extra or {})}
+    env.pop("SPIKE_LANE_HOLDER", None)
+    r = subprocess.run([str(FULFIL), "code", "--spec", str(spec_file), "--out", str(tmp_path / "out")],
+                       capture_output=True, text=True, env=env, timeout=300)
+    lines = [l for l in r.stdout.splitlines() if l.strip()]
+    assert lines, r.stderr[-500:]
+    return r.returncode, json.loads(lines[-1])
+
+
+def test_cli_makes_the_deliverable_and_prints_its_json(tmp_path, fake_ollama):
+    FakeOllama.replies = [PLAN, {"content": GOOD_TESTS}, {"content": GOOD_IMPL}, {"content": README}]
+    rc, res = cli(tmp_path, SPEC, {"OLLAMA_HOST": fake_ollama})
+    assert rc == 0 and res["ok"] is True and res["tests"] == "4 passed"
+    assert Path(res["dir"]).is_dir()
+
+
+def test_cli_bad_spec_is_one_json_line_and_exit_2(tmp_path):
+    rc, res = cli(tmp_path, {"language": "python"})
+    assert rc == 2 and res["ok"] is False and "brief" in res["error"]
+
+
+def test_cli_unreachable_model_is_a_json_failure_not_a_traceback(tmp_path):
+    rc, res = cli(tmp_path, SPEC, {"OLLAMA_HOST": "http://127.0.0.1:9"})
+    assert rc == 1 and res["ok"] is False and "Ollama" in res["error"]
+
+
+def test_an_unexpected_error_is_a_json_failure_not_a_traceback(tmp_path):
+    def broken(prompt, schema):
+        raise KeyError("surprise")
+    res = fc.fulfil_code(SPEC, tmp_path / "out", generate=broken)
+    assert res["ok"] is False and "surprise" in res["error"]

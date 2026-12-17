@@ -1,0 +1,41 @@
+;; spike-fulfil code: the sandbox every piece of model-written code runs in (tests, the stub red check).
+;; The code comes from a buyer's brief through a local model, so treat it as hostile:
+;;   no network at all, no writes outside the run's own folders, no reads of the home folder
+;;   (secrets, ~/.ssh, ~/.openclaw, ~/.claude, ~/.config, keychains, ~/Projects, ~/.gitconfig ...)
+;;   nor of other temp folders. Metadata (stat) stays readable: node resolves real paths through
+;;   the parents of its working folder. Params: WORK, TMP (the run's folders), HOME (the real home).
+(version 1)
+(allow default)
+
+(deny network*)
+
+(deny file-write*)
+(allow file-write*
+  (subpath (param "WORK"))
+  (subpath (param "TMP"))
+  (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (regex #"^/dev/fd/"))
+
+(deny file-read-data file-read-xattr
+  (subpath "/Users")
+  (subpath (param "HOME"))
+  (subpath "/private/tmp")
+  (subpath "/private/var/folders")
+  (subpath "/private/var/root")
+  (subpath "/Volumes")
+  (subpath "/Library/Keychains"))
+(allow file-read-data file-read-xattr
+  (subpath (param "WORK"))
+  (subpath (param "TMP")))
+
+;; The keychain and scripting other apps are services, not files: shut those doors too.
+(deny mach-lookup
+  (global-name "com.apple.SecurityServer")
+  (global-name "com.apple.securityd")
+  (global-name "com.apple.secd")
+  (global-name "com.apple.coreservices.appleevents"))
+(deny process-exec
+  (literal "/usr/bin/security")
+  (literal "/usr/bin/osascript")
+  (literal "/usr/bin/ssh")
+  (literal "/usr/bin/curl")
+  (literal "/usr/bin/sudo"))

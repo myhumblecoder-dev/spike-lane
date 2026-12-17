@@ -195,6 +195,7 @@ What the BotGuild gig runner calls. It makes the deliverable in the lane and pri
 ```bash
 spike-fulfil image --spec spec.json --out DIR   # {"prompt", "n": 1-4, "seed"?, "width"?, "height"?}
 spike-fulfil video --spec spec.json --out DIR   # {"brief", "seconds": 6-20, "seed"?, "aspect": "16:9", "voiceover"?, "music"?}
+spike-fulfil code  --spec spec.json --out DIR   # {"brief", "language": "python"|"typescript", "name"?, "acceptance"?: [...]}
 ```
 `video` is a headless ad film: `spike-animate new` drafts it with the local writer (`--shots` from the
 length), the story is set `commercial = true` (no MMAudio) and the gig's seed, then `look` for every
@@ -202,6 +203,23 @@ character and place, `board` and `film` run with no approvals. The film is cut t
 two-pass H.264/AAC 1280×720 to ≤ 9.5 MB (checked with ffprobe, re-encoded lower if over) and zipped with a
 `LICENSES.txt` as `DIR/film-<seed>.zip` (BotGuild takes zips, not video, up to 10 MB). Only 16:9 exists.
 `SPIKE_FULFIL_KEEP=1` keeps the film's work folder (`DIR/.work-film-<seed>/`); a failed job always keeps it.
+
+`code` (`fulfil_code.py`) turns a small code brief into `DIR/<name>/`: one module, its tests, README.md,
+.gitignore and an MIT LICENSE ("the commissioning buyer"); TypeScript adds a dependency-free package.json.
+Every line of code, test and README prose is written by the local **gemma4:26b** (Ollama on loopback only,
+`think: false`, temperature 0.2): plan (JSON) → named tests → implementation → run → repair the
+implementation (up to 4 rounds; tests are regenerated at most once, only if they don't parse/load).
+Files come back as raw fenced text, never JSON-escaped (that made gemma break string literals).
+Before delivery the suite must pass a fail-closed quality gate: ≥ 4 tests, each with a real assertion,
+importing the module, and it must mostly **fail** against a stub of the same API. Python is stdlib-only
+and tested with pytest; TypeScript has no npm dependencies and runs with `node --test` (Node ≥ 23.6
+strips types natively). The job takes the lane itself unless it already runs inside one.
+Result: `{ok, dir, files, tests: "N passed", summary, engines, repair_rounds, machine_minutes}`.
+
+Generated code only ever runs under `sandbox-exec -f sandbox/code-run.sb`: no network, writes only to
+the run's own temp folders, no reads of `/Users` (secrets, ~/.ssh, ~/.openclaw, ~/.claude, keychains,
+~/Projects …) or other temp folders, keychain/AppleEvents services and `security`/`osascript`/`curl`
+refused, a scrubbed environment (HOME is the work folder) and a 120 s limit that kills the process group.
 
 ## License
 
