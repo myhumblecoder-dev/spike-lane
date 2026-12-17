@@ -3,7 +3,7 @@
 ;;   no network at all, no writes outside the run's own folders, no reads of the home folder
 ;;   (secrets, ~/.ssh, ~/.openclaw, ~/.claude, ~/.config, keychains, ~/Projects, ~/.gitconfig ...)
 ;;   nor of other temp folders. Metadata (stat) stays readable: node resolves real paths through
-;;   the parents of its working folder. Params: WORK, TMP (the run's folders), HOME (the real home).
+;;   the parents of its working folder. Params: WORK, TMP (the run's folders), HOME (the real home), PYENV (the test interpreter's root).
 (version 1)
 (allow default)
 
@@ -25,7 +25,9 @@
   (subpath "/Library/Keychains"))
 (allow file-read-data file-read-xattr
   (subpath (param "WORK"))
-  (subpath (param "TMP")))
+  (subpath (param "TMP"))
+  ;; the test interpreter's own venv/prefix root (fulfil_code._pyenv_root refuses home-wide roots)
+  (subpath (param "PYENV")))
 
 ;; The keychain and scripting other apps are services, not files: shut those doors too.
 (deny mach-lookup

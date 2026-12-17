@@ -549,3 +549,33 @@ def test_an_unexpected_error_is_a_json_failure_not_a_traceback(tmp_path):
         raise KeyError("surprise")
     res = fc.fulfil_code(SPEC, tmp_path / "out", generate=broken)
     assert res["ok"] is False and "surprise" in res["error"]
+
+
+# --- the test interpreter (live 2026-12-17: under launchd the venv lives under /Users, which the
+# sandbox blocks, so every run died with PermissionError on pyvenv.cfg and burned 4 repair rounds) ---
+
+def test_a_test_python_in_a_blocked_folder_still_runs_in_the_sandbox(dirs, tmp_path, monkeypatch):
+    venv = tmp_path / "code-venv"                  # tmp_path is under /private/var/folders: read-denied
+    subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", str(venv)], check=True)
+    monkeypatch.setenv("SPIKE_CODE_PYTHON", str(venv / "bin" / "python"))
+    assert fc.test_python_cmd()[0] == str(venv / "bin" / "python")
+    write(dirs, wordfreq__py=GOOD_IMPL, test_wordfreq__py=GOOD_TESTS)
+    r = fc.run_tests("python", dirs, "test_wordfreq.py")
+    assert (r.passed, r.failed, r.collected) == (4, 0, True), r.output
+
+
+def test_the_sandbox_reads_only_the_interpreter_not_its_neighbours(dirs, tmp_path, monkeypatch):
+    venv = tmp_path / "code-venv"
+    subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", str(venv)], check=True)
+    (tmp_path / "secret.txt").write_text("s3cret")
+    monkeypatch.setenv("SPIKE_CODE_PYTHON", str(venv / "bin" / "python"))
+    (dirs.work / "probe.py").write_text(f"print(open({str(tmp_path / 'secret.txt')!r}).read())")
+    r = fc.run_sandboxed([*fc.test_python_cmd()[:1], "probe.py"], dirs)
+    assert r.rc != 0 and "s3cret" not in r.out
+
+
+def test_a_broken_test_python_stops_the_run_before_any_model_call(tmp_path, monkeypatch):
+    monkeypatch.setenv("SPIKE_CODE_PYTHON", str(tmp_path / "missing" / "bin" / "python"))
+    model = Scripted()
+    res = fc.fulfil_code(SPEC, tmp_path / "out", generate=model)
+    assert res["ok"] is False and "test environment" in res["error"] and model.prompts == []

@@ -224,3 +224,14 @@ refused, a scrubbed environment (HOME is the work folder) and a 120 s limit that
 ## License
 
 MIT — see [LICENSE](LICENSE). This covers the code here only: the models it runs are downloaded separately under their own licenses (MMAudio's weights are non-commercial, CC-BY-NC).
+
+
+### Code gigs: test interpreter
+
+`spike-fulfil code` runs buyer tests with a dedicated interpreter, never Spike's own venv (which the
+sandbox cannot read): `SPIKE_CODE_PYTHON`, else `.code-venv/bin/python`. Create it once:
+
+    /opt/homebrew/bin/python3.14 -m venv .code-venv && .code-venv/bin/pip install 'pytest==9.*'
+
+The sandbox may read that venv's folder only. A run checks, before any model call, that pytest
+starts inside the sandbox, and fails fast with "test environment broken" if not.

@@ -48,6 +48,10 @@ MIN_TESTS = 4
 PLAN_TRIES = 3
 REPLY_TRIES = 3
 SAFE_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+# The interpreter that runs buyer tests. Under launchd the first python on PATH is Spike's own venv
+# under /Users, which the sandbox (rightly) cannot read, so it is chosen explicitly and only its own
+# folder is opened to the sandbox: SPIKE_CODE_PYTHON, else spike-lane/.code-venv, else this python.
+CODE_VENV = HERE / ".code-venv"
 LANGUAGES = ("python", "typescript")
 JUNK = {"__pycache__", ".pytest_cache", "node_modules", ".mypy_cache", ".ruff_cache", ".DS_Store", ".venv"}
 
@@ -104,7 +108,7 @@ def run_sandboxed(cmd: list[str], dirs: RunDirs, timeout: float = RUN_TIMEOUT) -
     env = {"PATH": SAFE_PATH, "HOME": str(dirs.work), "TMPDIR": f"{dirs.tmp}/", "LANG": "en_US.UTF-8",
            "PYTHONDONTWRITEBYTECODE": "1", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "NO_COLOR": "1"}
     full = ["/usr/bin/sandbox-exec", "-f", str(SANDBOX_PROFILE), "-D", f"WORK={dirs.work}",
-            "-D", f"TMP={dirs.tmp}", "-D", f"HOME={_real_home()}", *cmd]
+            "-D", f"TMP={dirs.tmp}", "-D", f"HOME={_real_home()}", "-D", f"PYENV={_pyenv_root()}", *cmd]
     p = subprocess.Popen(full, cwd=dirs.work, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, start_new_session=True)
     timed_out = False
@@ -147,15 +151,41 @@ class SuiteRun:
         return self.collected and self.passed >= MIN_TESTS and self.failed == 0 and self.errors == 0
 
 
-def _pytest_cmd() -> list[str]:
-    if os.environ.get("SPIKE_PYTEST"):
-        return [os.environ["SPIKE_PYTEST"]]
-    if importlib.util.find_spec("pytest"):
-        return [sys.executable, "-m", "pytest"]
-    exe = shutil.which("pytest", path=f"{SAFE_PATH}:{os.environ.get('PATH', '')}")
-    if not exe:
-        raise ModelError("pytest is not installed on this machine")
-    return [exe]
+def test_python() -> str:
+    if os.environ.get("SPIKE_CODE_PYTHON"):
+        return os.environ["SPIKE_CODE_PYTHON"]
+    venv = CODE_VENV / "bin" / "python"
+    return str(venv) if venv.exists() else sys.executable
+
+
+test_python.__test__ = False     # not a pytest test
+
+
+def test_python_cmd() -> list[str]:
+    return [test_python(), "-m", "pytest"]
+
+
+test_python_cmd.__test__ = False
+
+
+def _pyenv_root() -> str:
+    """The folder the sandbox may read for the test interpreter: its venv (or prefix) root only."""
+    root = os.path.realpath(Path(test_python()).parent.parent)
+    home = str(_real_home())
+    if root in ("/", "/Users", "/private", "/private/var") or home.startswith(root.rstrip("/") + "/") or root == home:
+        raise ModelError(f"test environment: refusing to open {root} to the sandbox")
+    return root
+
+
+def preflight(lang: str, dirs: "RunDirs") -> None:
+    """Fail fast, before any model call, if the sandbox cannot run this language's tests."""
+    cmd = [test_python(), "-c", "import pytest"] if lang == "python" else [_node(), "-e", "0"]
+    try:
+        r = run_sandboxed(cmd, dirs, timeout=60)
+    except (OSError, ModelError) as e:
+        raise ModelError(f"test environment broken: {e}") from e
+    if r.rc != 0:
+        raise ModelError(f"test environment broken: {cmd[0]} cannot run in the sandbox: {r.out.strip()[-300:]}")
 
 
 def _node() -> str:
@@ -167,7 +197,7 @@ def _node() -> str:
 
 def run_tests(lang: str, dirs: RunDirs, test_file: str) -> SuiteRun:
     if lang == "python":
-        r = run_sandboxed([*_pytest_cmd(), "-q", "--tb=short", "-p", "no:cacheprovider", test_file], dirs)
+        r = run_sandboxed([*test_python_cmd(), "-q", "--tb=short", "-p", "no:cacheprovider", test_file], dirs)
         counts = {"passed": 0, "failed": 0, "error": 0}
         summary = [l for l in r.out.splitlines() if re.search(r"\b\d+ (passed|failed|errors?)\b.* in [\d.]+s", l)]
         if summary:
@@ -747,6 +777,7 @@ def fulfil_code(spec: dict, out: Path, generate=None) -> dict:
         lane_fd = spike_lane.acquire("spike-fulfil-code", ["spike-fulfil", "code"], wait=None)
     dirs = make_run_dirs()
     try:
+        preflight(job.lang, dirs)
         res = _build(job, Path(out), generate, dirs)
     except ModelError as e:
         res = {"ok": False, "error": str(e)}
