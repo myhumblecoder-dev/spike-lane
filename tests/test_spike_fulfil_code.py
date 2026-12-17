@@ -831,3 +831,83 @@ def test_an_unreachable_ollama_still_stops_the_job_at_once(tmp_path):
         raise fc.ModelError("could not reach Ollama at http://127.0.0.1:9")
     res = fc.fulfil_code(SPEC, tmp_path / "out", generate=gen)
     assert res["ok"] is False and "could not reach" in res["error"]
+
+
+# --- a CLI prints what its tests saw (live 2026-12-17: ts3 wordfreq passed 4 tests that collected
+# io.out calls as lines, but the entry wired io.out to process.stdout.write and printed one run-on line) ---
+
+TS_ENTRY_WRITE = TS_IMPL + '''
+if (import.meta.main) {
+  process.exitCode = main(process.argv.slice(2), { out: (s) => process.stdout.write(s), err: (s) => process.stderr.write(s) });
+}
+'''
+TS_ENTRY_LOG = TS_IMPL + '''
+if (import.meta.main) {
+  process.exitCode = main(process.argv.slice(2), { out: (line) => console.log(line), err: (line) => console.error(line) });
+}
+'''
+
+
+def test_a_typescript_module_that_bypasses_console_log_is_sent_back():
+    probs = fc.impl_problems("typescript", TS_ENTRY_WRITE, "wordfreq")
+    assert any("process.stdout.write" in p and "console.log" in p for p in probs)
+
+
+def test_a_typescript_module_that_prints_lines_with_console_log_passes():
+    assert fc.impl_problems("typescript", TS_ENTRY_LOG, "wordfreq") == []
+
+
+def test_typescript_prompts_agree_that_io_out_takes_one_line():
+    job = fc.check_spec({**SPEC, "language": "typescript"})
+    plan = fc.make_plan(job, Scripted(TS_PLAN))
+    tp = fc.tests_prompt(job, plan)
+    assert "one line" in tp and "without a trailing newline" in tp
+    rules = fc.IMPL_RULES["typescript"]
+    assert "console.log(line)" in rules and "process.stdout.write" not in rules.replace("never process.stdout.write", "")
+
+
+def test_a_typescript_suite_with_a_bad_import_fails_the_quality_gate():
+    # live 2026-12-17: `import assert from "annot/strict"` failed to load, and 4 repairs of correct code followed
+    garbled = TS_TESTS.replace('"node:assert/strict"', '"annot/strict"')
+    probs = fc.quality_problems("typescript", garbled, "wordfreq")
+    assert any("annot/strict" in p for p in probs)
+
+
+# --- an import written inside a test body (live 2026-12-17: 2 of 5 wordfreq runs lost all 3 builds to
+# `import { writeFileSync } from "node:fs";` inside test(...), which never parses) ---
+
+NESTED_IMPORT_TESTS = TS_TESTS.replace(
+    'test("punctuation is ignored", () => {\n',
+    'test("punctuation is ignored", () => {\n  import { writeFileSync } from "node:fs";\n')
+
+
+def test_an_import_inside_a_test_body_is_hoisted_to_the_top():
+    out = fc.hoist_imports(NESTED_IMPORT_TESTS)
+    lines = out.splitlines()
+    assert 'import { writeFileSync } from "node:fs";' in lines[:4]
+    assert "  import" not in out
+    assert out.replace('import { writeFileSync } from "node:fs";\n', "", 1) == TS_TESTS
+
+
+def test_hoisting_leaves_a_suite_without_nested_imports_untouched():
+    assert fc.hoist_imports(TS_TESTS) == TS_TESTS
+
+
+def test_a_typescript_suite_with_a_nested_import_builds_without_regenerating(tmp_path):
+    model = Scripted(TS_PLAN, files(content=NESTED_IMPORT_TESTS), files(content=TS_IMPL), files(content=README))
+    res = fc.fulfil_code({**SPEC, "language": "typescript"}, tmp_path / "out", generate=model, builds=1)
+    assert res["ok"] is True and res["tests"] == "4 passed" and len(model.prompts) == 4
+
+
+# --- argv is the arguments only (live 2026-12-17: ts29 wired main(process.argv, ...) and its tests passed a
+# fake program name first, so the real CLI read its own source as the text file) ---
+
+def test_a_typescript_entry_that_passes_the_whole_process_argv_is_sent_back():
+    whole = TS_ENTRY_LOG.replace("process.argv.slice(2)", "process.argv")
+    assert any("process.argv.slice(2)" in p for p in fc.impl_problems("typescript", whole, "wordfreq"))
+
+
+def test_the_typescript_test_prompt_says_argv_has_no_program_name():
+    job = fc.check_spec({**SPEC, "language": "typescript"})
+    p = fc.tests_prompt(job, fc.make_plan(job, Scripted(TS_PLAN)))
+    assert "never includes the program name" in p

@@ -231,6 +231,24 @@ _TS_PARSE = ('const m=require("node:module"),fs=require("node:fs");'
              'catch(e){console.log(String(e.message||e));process.exit(1)}')
 
 
+_NESTED_IMPORT = re.compile(r"""^[ \t]+(import\s[^;\n]*?\sfrom\s+["'][^"']+["'];?)[ \t]*\n""", re.M)
+_TOP_IMPORT = re.compile(r"""^import\s[^\n]*\n""", re.M)
+
+
+def hoist_imports(src: str) -> str:
+    """An indented one-line `import ... from "..."` never parses (imports are top-level only), so moving
+    it to the top cannot change code that worked. Duplicates of a top-level import are dropped."""
+    nested = [m.group(1).rstrip(";") + ";" for m in _NESTED_IMPORT.finditer(src)]
+    if not nested:
+        return src
+    body = _NESTED_IMPORT.sub("", src)
+    tops = list(_TOP_IMPORT.finditer(body))
+    have = {m.group(0).strip() for m in tops}
+    add = "".join(f"{line}\n" for line in dict.fromkeys(nested) if line not in have)
+    at = tops[-1].end() if tops else 0
+    return body[:at] + add + body[at:]
+
+
 def parse_problem(lang: str, src: str, name: str, dirs: RunDirs) -> str | None:
     """Why `src` does not parse, or None."""
     if lang == "python":
@@ -285,6 +303,9 @@ def quality_problems(lang: str, test_src: str, module: str) -> list[str]:
     mod = re.escape(module)
     imports = re.search(rf"""(from\s+|import\s*\(\s*)["']\./{mod}(\.ts|\.js)?["']""", test_src)
     problems = [] if imports else [f"the tests never import ./{module}.ts"]
+    specs = re.findall(r"""(?:from\s+|import\s*\(\s*|require\s*\(\s*|^import\s+)["']([^"']+)["']""", test_src, re.M)
+    problems += [f"the tests import \"{s}\": only node: built-ins and ./{module}.ts are allowed"
+                 for s in specs if not s.startswith("node:") and not s.startswith("./")]
     starts = list(re.finditer(r"""\b(?:test|it)\s*\(\s*(["'`])(.+?)\1""", test_src))
     if len(starts) < MIN_TESTS:
         problems.append(f"{len(starts)} tests; at least {MIN_TESTS} are needed")
@@ -570,6 +591,9 @@ def test_missing_file_exits_1(tmp_path, capsys):
 4. Node built-ins only ("node:fs", "node:os", "node:path"); temp files under
    fs.mkdtempSync(path.join(os.tmpdir(), "t-")). Call a CLI as main([...], io) with an io that collects
    the strings, then assert the return code and output. Never start child processes.
+   Each io.out / io.err call is one line without a trailing newline (the program prints it with
+   console.log), so collect the calls in a string array and compare that array of lines.
+   argv never includes the program name: pass only the arguments, e.g. main([file, "--top", "2"], io).
 5. Erasable TypeScript only: no enums, no namespaces, no parameter properties; `import type` for types."""
     return f"""TASK: write the test file `{plan.test_file}` for the module `{plan.module_file}` (it does not exist yet).
 
@@ -595,9 +619,10 @@ IMPL_RULES = {
 2. Export every API function exactly as named, with types.
 3. Erasable TypeScript only (Node runs it by stripping types): no enums, no namespaces, no parameter
    properties, `import type` for type-only imports.
-4. A CLI's main(argv, io) writes through io and RETURNS the exit code. End the file with:
+4. A CLI's main(argv, io) writes through io and RETURNS the exit code. Each io.out(line) / io.err(line)
+   call is ONE line without a trailing newline; never process.stdout.write. End the file with:
    if (import.meta.main) {
-     process.exitCode = main(process.argv.slice(2), { out: (s) => process.stdout.write(s), err: (s) => process.stderr.write(s) });
+     process.exitCode = main(process.argv.slice(2), { out: (line) => console.log(line), err: (line) => console.error(line) });
    }
 5. No network.""",
 }
@@ -770,8 +795,16 @@ def impl_problems(lang: str, src: str, stem: str) -> list[str]:
                     and m.split(".")[0] not in (stem, "__future__")}
         return [f"`import {m}` is not allowed: use the Python standard library only" for m in sorted(bad)]
     specs = re.findall(r"""(?:from\s+|import\s*\(\s*|require\s*\(\s*|^import\s+)["']([^"']+)["']""", src, re.M)
-    return [f"import of \"{s}\" is not allowed: only node: built-ins" for s in specs
-            if not s.startswith("node:") and not s.startswith("./")]
+    probs = [f"import of \"{s}\" is not allowed: only node: built-ins" for s in specs
+             if not s.startswith("node:") and not s.startswith("./")]
+    if "import.meta.main" in src and "main(process.argv.slice(2)" not in src:
+        probs.append("the entry must call main(process.argv.slice(2), ...): argv is the arguments only, "
+                     "never the node binary or the script path")
+    for stream, fn in (("stdout", "console.log"), ("stderr", "console.error")):
+        if f"process.{stream}.write" in src:            # io.out gets one line; only console.* adds the newline
+            probs.append(f"process.{stream}.write is not allowed: print each line with {fn}(line), as the "
+                         f"tests assume io.out / io.err receive one line without a trailing newline")
+    return probs
 
 
 GITIGNORE = {"python": "__pycache__/\n*.pyc\n.pytest_cache/\n.venv/\n.DS_Store\n",
@@ -874,6 +907,8 @@ def _build(job: Job, out: Path, generate, dirs: RunDirs) -> dict:
     regenerated, rounds, test_fixes, note = False, 0, 0, ""
     last_sig, same, adjudicated = None, 0, False
     while True:
+        if lang == "typescript":
+            tests = hoist_imports(tests)
         bad = parse_problem(lang, tests, plan.test_file, dirs)
         if bad:
             if regenerated:
