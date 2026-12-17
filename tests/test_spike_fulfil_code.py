@@ -376,7 +376,7 @@ def test_a_failing_implementation_is_repaired_and_the_tests_are_left_alone(tmp_p
 
 def test_it_gives_up_after_four_repair_rounds(tmp_path):
     model = Scripted(PLAN, files(content=GOOD_TESTS), *[files(content=BUGGY_IMPL)] * 5)
-    res = fc.fulfil_code(SPEC, tmp_path / "out", generate=model)
+    res = fc.fulfil_code(SPEC, tmp_path / "out", generate=model, builds=1)
     assert res["ok"] is False and "4 repair" in res["error"]
     assert not model.replies
 
@@ -384,16 +384,16 @@ def test_it_gives_up_after_four_repair_rounds(tmp_path):
 def test_tests_that_do_not_parse_are_regenerated_once(tmp_path):
     model = Scripted(PLAN, files(content="def test_x(:\n"), files(content=GOOD_IMPL), files(content=GOOD_TESTS),
                      files(content=README))
-    res = fc.fulfil_code(SPEC, tmp_path / "out", generate=model)
+    res = fc.fulfil_code(SPEC, tmp_path / "out", generate=model, builds=1)
     assert deliverable(res) and res["tests"] == "4 passed"
     model = Scripted(PLAN, files(content="def test_x(:\n"), files(content=GOOD_IMPL), files(content="def y(:\n"))
-    res = fc.fulfil_code(SPEC, tmp_path / "out2", generate=model)
+    res = fc.fulfil_code(SPEC, tmp_path / "out2", generate=model, builds=1)
     assert res["ok"] is False and "parse" in res["error"]
 
 
 def test_a_suite_that_passes_against_a_stub_is_rejected(tmp_path):
     model = Scripted(PLAN, files(content=STUB_PASSING_TESTS), files(content=GOOD_IMPL), files(content=README))
-    res = fc.fulfil_code(SPEC, tmp_path / "out", generate=model)
+    res = fc.fulfil_code(SPEC, tmp_path / "out", generate=model, builds=1)
     assert res["ok"] is False and "stub" in res["error"]
     assert not (tmp_path / "out" / "wordfreq").exists()
 
@@ -401,7 +401,7 @@ def test_a_suite_that_passes_against_a_stub_is_rejected(tmp_path):
 def test_a_trivial_suite_is_rejected(tmp_path):
     weak = GOOD_TESTS.replace('assert count_words("") == {}', "assert True")
     model = Scripted(PLAN, files(content=weak), files(content=GOOD_IMPL), files(content=README))
-    res = fc.fulfil_code(SPEC, tmp_path / "out", generate=model)
+    res = fc.fulfil_code(SPEC, tmp_path / "out", generate=model, builds=1)
     assert res["ok"] is False and "quality" in res["error"]
 
 
@@ -579,3 +579,149 @@ def test_a_broken_test_python_stops_the_run_before_any_model_call(tmp_path, monk
     model = Scripted()
     res = fc.fulfil_code(SPEC, tmp_path / "out", generate=model)
     assert res["ok"] is False and "test environment" in res["error"] and model.prompts == []
+
+
+# --- the entry point: the tests call functions, so Spike itself starts the CLI the way a buyer would ---
+
+CLI_MAIN = '''
+
+def main(argv=None) -> int:
+    import argparse
+    ap = argparse.ArgumentParser(description="top words")
+    ap.add_argument("text")
+    a = ap.parse_args(argv)
+    for w, c in top_words(a.text, 10):
+        print(w, c)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
+CLI_IMPL = GOOD_IMPL + CLI_MAIN
+BROKEN_ENTRY = GOOD_IMPL + CLI_MAIN.replace("raise SystemExit(main())", "raise SystemExit(mian())")
+
+
+def test_a_cli_whose_entry_point_crashes_is_sent_back_for_repair(tmp_path):
+    model = Scripted(PLAN, files(content=GOOD_TESTS), files(content=BROKEN_ENTRY),
+                     files(content=CLI_IMPL), files(content=README))
+    res = fc.fulfil_code(SPEC, tmp_path / "out", generate=model)
+    d = deliverable(res)
+    assert res["repair_rounds"] == 1 and "mian" in model.prompts[3]          # the crash went to the repair
+    assert (d / "wordfreq.py").read_text() == CLI_IMPL
+
+
+def test_the_entry_point_check_runs_in_the_sandbox_and_passes_a_good_cli(dirs):
+    (dirs.work / "wordfreq.py").write_text(CLI_IMPL)
+    assert fc.entry_problem("python", dirs, "wordfreq.py") is None
+    (dirs.work / "wordfreq.py").write_text(BROKEN_ENTRY)
+    assert "mian" in fc.entry_problem("python", dirs, "wordfreq.py")
+
+
+def test_a_library_without_an_entry_point_is_not_run(dirs):
+    (dirs.work / "wordfreq.py").write_text(GOOD_IMPL)
+    assert fc.entry_problem("python", dirs, "wordfreq.py") is None
+
+
+# --- a mistake inside a test is the test's fault (live 2026-12-17: 4 of 18 csv2json runs died
+# repairing correct code against `capsys.readouterray()`) ---
+
+TYPO_TESTS = GOOD_TESTS + '''
+
+def test_output_is_printed(capsys):
+    print("x")
+    assert capsys.readouterray().out == "x\\n"
+'''
+
+
+def test_a_test_that_misuses_pytest_is_regenerated_not_blamed_on_the_code(tmp_path):
+    model = Scripted(PLAN, files(content=TYPO_TESTS), files(content=GOOD_IMPL),
+                     files(content=GOOD_TESTS), files(content=README))
+    res = fc.fulfil_code(SPEC, tmp_path / "out", generate=model)
+    d = deliverable(res)
+    assert res["repair_rounds"] == 0
+    assert (d / "test_wordfreq.py").read_text() == GOOD_TESTS
+    fix = model.prompts[3]                       # a targeted fix of the TEST, carrying the real error
+    assert "readouterray" in fix and "test_output_is_printed" in fix and "wordfreq.py" in fix
+
+
+def test_a_test_fix_is_tried_twice_at_most(tmp_path):
+    model = Scripted(PLAN, files(content=TYPO_TESTS), files(content=GOOD_IMPL),
+                     files(content=TYPO_TESTS), files(content=TYPO_TESTS))
+    res = fc.fulfil_code(SPEC, tmp_path / "out", generate=model, builds=1)
+    assert res["ok"] is False and "test" in res["error"] and len(model.prompts) == 5
+
+
+def test_the_test_prompt_says_how_to_compare_printed_output():
+    job = fc.check_spec(SPEC)
+    p = fc.tests_prompt(job, fc.make_plan(job, Scripted(PLAN)))
+    assert "out, err = capsys.readouterr()" in p and "splitlines()" in p and "never compare printed" in p.lower()
+
+
+@pytest.mark.parametrize("output,fault", [
+    ("test_wordfreq.py:22: in test_x\n    err = capsys.readouterray().err\nE   AttributeError: 'CaptureFixture' object has no attribute 'readouterray'", True),
+    ("test_wordfreq.py:9: in test_x\n    assert helper(1)\nE   NameError: name 'helper' is not defined", True),
+    ("test_wordfreq.py:5: in test_x\n    assert top_words('a', 1)\nwordfreq.py:3: in top_words\n    return foo\nE   NameError: name 'foo' is not defined", False),
+    ("test_wordfreq.py:5: in test_x\n    wordfreq.nope()\nE   AttributeError: module 'wordfreq' has no attribute 'nope'", False),
+    ("test_wordfreq.py:5: in test_x\n    assert top_words('a', 1) == []\nE   AssertionError: assert [('a', 1)] == []", False),
+])
+def test_test_side_errors_are_told_apart_from_code_errors(output, fault):
+    assert fc.test_side_error(output, "test_wordfreq.py", "wordfreq") is fault
+
+
+# --- whole fresh builds: one build succeeds ~60-75% of the time live, and failures are independent ---
+
+def test_a_failed_build_is_retried_from_a_fresh_plan(tmp_path):
+    model = Scripted(PLAN, files(content=TYPO_TESTS), files(content=GOOD_IMPL),     # build 1: tests
+                     files(content=TYPO_TESTS), files(content=TYPO_TESTS),          # stay broken
+                     PLAN, files(content=GOOD_TESTS), files(content=GOOD_IMPL), files(content=README))
+    res = fc.fulfil_code(SPEC, tmp_path / "out", generate=model)
+    assert deliverable(res) and res["builds"] == 2
+
+
+def test_builds_stop_after_three(tmp_path):
+    bad = [PLAN, files(content=TYPO_TESTS), files(content=GOOD_IMPL), files(content=TYPO_TESTS),
+           files(content=TYPO_TESTS)]
+    model = Scripted(*(bad * 3))
+    res = fc.fulfil_code(SPEC, tmp_path / "out", generate=model)
+    assert res["ok"] is False and "3 builds" in res["error"] and model.replies == []
+
+
+# --- Ollama sometimes answers 500 mid-generation (live 2026-12-17, also seen Jun-Aug): retry it ---
+
+class Flaky500(http.server.BaseHTTPRequestHandler):
+    fails = 0
+    calls = 0
+
+    def log_message(self, *a):
+        pass
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        type(self).calls += 1
+        if type(self).calls <= type(self).fails:
+            self.send_response(500)
+            self.end_headers()
+            return
+        out = json.dumps({"response": "```python\nx = 1\n```"}).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
+
+@pytest.mark.parametrize("fails,ok", [(1, True), (2, True), (3, False)])
+def test_a_transient_ollama_500_is_retried(monkeypatch, fails, ok):
+    Flaky500.fails, Flaky500.calls = fails, 0
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Flaky500)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    monkeypatch.setenv("OLLAMA_HOST", f"http://127.0.0.1:{srv.server_address[1]}")
+    monkeypatch.setattr(fc.time, "sleep", lambda s: None)
+    try:
+        if ok:
+            assert "x = 1" in fc.ollama_generate("p", None)["content"] and Flaky500.calls == fails + 1
+        else:
+            with pytest.raises(fc.ModelError, match="500"):
+                fc.ollama_generate("p", None)
+    finally:
+        srv.shutdown()

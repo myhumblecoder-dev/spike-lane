@@ -42,6 +42,9 @@ from spike_animate import ENGINE_LICENSES  # noqa: E402
 SANDBOX_PROFILE = HERE / "sandbox" / "code-run.sb"
 MODEL = "gemma4:26b"            # fixed: the deliverable is written by this local model and no other
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "0.0.0.0"}
+OLLAMA_TRIES = 3                # one call: the first try plus two retries on a 5xx
+MAX_BUILDS = 3                  # whole fresh builds (plan → tests → code); live, one build passes ~60-75%
+MAX_TEST_FIXES = 2              # targeted fixes of a test file whose own code is wrong
 RUN_TIMEOUT = 120.0             # seconds of wall clock for one sandboxed run
 MAX_REPAIRS = 4
 MIN_TESTS = 4
@@ -368,8 +371,16 @@ def ollama_generate(prompt: str, schema: dict | None) -> dict:
     req = urllib.request.Request(f"{host}/api/generate", data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=900) as r:
-            reply = json.loads(r.read())
+        for attempt in range(OLLAMA_TRIES):
+            try:
+                with urllib.request.urlopen(req, timeout=900) as r:
+                    reply = json.loads(r.read())
+                break
+            except urllib.error.HTTPError as e:      # 5xx mid-generation happens now and then: retry it
+                if e.code < 500 or attempt == OLLAMA_TRIES - 1:
+                    raise
+                _log(f"Ollama answered {e.code}; retrying ({attempt + 1}/{OLLAMA_TRIES - 1})")
+                time.sleep(5 * (attempt + 1))
     except (OSError, urllib.error.URLError) as e:
         raise ModelError(f"could not reach Ollama at {host} ({e}); is `ollama serve` running?") from None
     except ValueError:
@@ -528,6 +539,9 @@ def tests_prompt(job: Job, plan: Plan) -> str:
 5. No network, no sleeping, nothing outside tmp_path. Each test 3-12 lines.
 6. Expected text is built in code, never as a multi-line string literal: for JSON output compare
    parsed values, e.g. `assert json.loads(captured.out) == [{{"a": "1"}}]`.
+7. Read printed output exactly like this: `out, err = capsys.readouterr()` (the method is readouterr).
+   Never compare printed text to one exact string (print adds a newline): compare `json.loads(out)`
+   for JSON, `out.splitlines()` for lines, or check `"word" in out`.
 Example of a CLI test (argv never includes the program name):
 def test_missing_file_exits_1(tmp_path, capsys):
     code = main([str(tmp_path / "nope.csv")])
@@ -577,6 +591,34 @@ IMPL_RULES = {
    }
 5. No network.""",
 }
+
+
+def test_fix_prompt(job: Job, plan: Plan, tests: str, impl: str, failure: str) -> str:
+    fence = FENCE[job.lang]
+    return f"""TASK: fix the test file `{plan.test_file}`. The module `{plan.module_file}` is correct; the
+failure below comes from a mistake inside the tests themselves (a misspelt pytest helper, an undefined
+name, a wrong use of a fixture).
+
+{_brief_block(job)}
+<module file="{plan.module_file}">
+{impl}
+</module>
+
+<tests file="{plan.test_file}">
+{tests}
+</tests>
+
+What went wrong:
+<failure>
+{failure[-4000:]}
+</failure>
+
+Rules:
+1. Fix ONLY the mistake. Keep every test function and its name; keep what each test asserts.
+2. Read printed output exactly like this: `out, err = capsys.readouterr()`.
+3. Never compare printed text to one exact string: use `json.loads(out)`, `out.splitlines()` or `in`.
+
+Reply with the whole corrected test file in one ```{fence} block and nothing else."""
 
 
 def impl_prompt(job: Job, plan: Plan, tests: str) -> str:
@@ -767,7 +809,7 @@ def clean_tree(d: Path) -> None:
 
 # --- the job ---------------------------------------------------------------------------------------
 
-def fulfil_code(spec: dict, out: Path, generate=None) -> dict:
+def fulfil_code(spec: dict, out: Path, generate=None, builds: int = MAX_BUILDS) -> dict:
     job = check_spec(spec)
     real_model = generate is None
     generate = generate or ollama_generate
@@ -778,7 +820,20 @@ def fulfil_code(spec: dict, out: Path, generate=None) -> dict:
     dirs = make_run_dirs()
     try:
         preflight(job.lang, dirs)
-        res = _build(job, Path(out), generate, dirs)
+        errors: list[str] = []
+        for b in range(1, builds + 1):
+            if b > 1:
+                shutil.rmtree(dirs.root, ignore_errors=True)
+                dirs = make_run_dirs()
+            res = _build(job, Path(out), generate, dirs)
+            if res.get("ok"):
+                res["builds"] = b
+                break
+            errors.append(res.get("error", "?"))
+            _log(f"build {b} of {builds} failed: {errors[-1]}")
+        else:
+            res = {"ok": False, "error": errors[-1] if builds == 1 else
+                   f"no passing build in {builds} builds; last: {errors[-1]}"}
     except ModelError as e:
         res = {"ok": False, "error": str(e)}
     except Exception as e:                                 # the caller reads one JSON line, never a traceback
@@ -803,7 +858,7 @@ def _build(job: Job, out: Path, generate, dirs: RunDirs) -> dict:
     extra = {"package.json": _package_json(plan)} if lang == "typescript" else {}
     for name, src in extra.items():
         (dirs.work / name).write_text(src)
-    regenerated, rounds = False, 0
+    regenerated, rounds, test_fixes = False, 0, 0
     while True:
         bad = parse_problem(lang, tests, plan.test_file, dirs)
         if bad:
@@ -822,12 +877,28 @@ def _build(job: Job, out: Path, generate, dirs: RunDirs) -> dict:
             run = run_tests(lang, dirs, plan.test_file)
             clean_tree(dirs.work)
             if run.green:
-                break
-            if not run.collected and not run.passed and _tests_at_fault(lang, run.output, plan) and not regenerated:
-                _log("the tests do not load; regenerating them (once)")
-                tests, regenerated = _ask_file(generate, tests_prompt(job, plan)), True
-                continue
-            failure = run.output
+                entry = entry_problem(lang, dirs, plan.module_file)
+                clean_tree(dirs.work)
+                if not entry:
+                    break
+                run = None
+            failure_from_entry = entry if run is None else None
+            if failure_from_entry:
+                failure = failure_from_entry
+            else:
+                if lang == "python" and test_side_error(run.output, plan.test_file, plan.stem):
+                    if test_fixes >= MAX_TEST_FIXES:
+                        return {"ok": False, "error": f"the tests are still broken after {MAX_TEST_FIXES} "
+                                                      f"test fixes: {_last_line(run.output)}"}
+                    test_fixes += 1
+                    _log(f"test fix {test_fixes}: the tests themselves are wrong: {_last_line(run.output)}")
+                    tests = _ask_file(generate, test_fix_prompt(job, plan, tests, impl, run.output))
+                    continue
+                if not regenerated and not run.collected and not run.passed and _tests_at_fault(lang, run.output, plan):
+                    _log("the tests do not load; regenerating them (once)")
+                    tests, regenerated = _ask_file(generate, tests_prompt(job, plan)), True
+                    continue
+                failure = run.output
         if rounds >= MAX_REPAIRS:
             return {"ok": False, "error": f"the tests still fail after {MAX_REPAIRS} repair rounds: "
                                           f"{_last_line(failure)}"}
@@ -856,6 +927,49 @@ def _build(job: Job, out: Path, generate, dirs: RunDirs) -> dict:
     return {"ok": True, "dir": str(final), "summary": plan.summary, "tests": f"{run.passed} passed",
             "files": sorted(str(p.relative_to(final)) for p in final.rglob("*") if p.is_file()),
             "engines": [dict(ENGINE)], "repair_rounds": rounds}
+
+
+def entry_problem(lang: str, dirs: RunDirs, module_file: str) -> str | None:
+    """The tests call functions in-process, so start a CLI the way a buyer would (`--help`, in the
+    sandbox). None if it starts cleanly or the module has no entry point."""
+    src = (dirs.work / module_file).read_text()
+    if lang == "python":
+        if "__name__" not in src or "__main__" not in src:
+            return None
+        r = run_sandboxed([test_python(), module_file, "--help"], dirs, timeout=30)
+        if r.rc == 0:
+            return None
+        return f"running `python3 {module_file} --help` failed (exit {r.rc}):\n{r.out.strip()[-1500:]}"
+    if "import.meta.main" not in src:
+        return None
+    r = run_sandboxed([_node(), module_file, "--help"], dirs, timeout=30)
+    if "\n    at " in r.out and "Error" in r.out:
+        return f"running `node {module_file} --help` crashed:\n{r.out.strip()[-1500:]}"
+    return None
+
+
+_LOC = re.compile(r"^(\S+\.py):\d+: in ")
+_E = re.compile(r"^E\s+(\w+(?:Error|Exception)?):?\s*(.*)")
+
+
+def test_side_error(output: str, test_file: str, stem: str) -> bool:
+    """A failure raised by the test's own mistake (a misspelt pytest helper, an undefined name in the
+    test, a missing fixture): no repair of the code can fix it, so the tests must be regenerated."""
+    if re.search(r"fixture '[^']+' not found", output):
+        return True
+    where = None
+    for line in output.splitlines():
+        loc = _LOC.match(line)
+        if loc:
+            where = loc.group(1)
+            continue
+        e = _E.match(line)
+        if e and where:
+            kind, msg = e.group(1), e.group(2)
+            if where.endswith(test_file) and kind in ("AttributeError", "NameError") and stem not in msg:
+                return True
+            where = None
+    return False
 
 
 def _tests_at_fault(lang: str, output: str, plan: Plan) -> bool:
