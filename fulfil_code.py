@@ -70,6 +70,10 @@ class ModelError(RuntimeError):
     pass
 
 
+class OllamaHiccup(ModelError):
+    """Ollama kept answering 5xx through its retries: costs the build, not the whole job."""
+
+
 class BadReply(ModelError):
     """The model answered, but not with the JSON asked for (worth asking again)."""
 
@@ -368,10 +372,12 @@ def ollama_generate(prompt: str, schema: dict | None) -> dict:
             "keep_alive": "120s", "options": {"temperature": 0.2, "num_ctx": 16384, "num_predict": 8192}}
     if schema is not None:
         body["format"] = schema
-    req = urllib.request.Request(f"{host}/api/generate", data=json.dumps(body).encode(),
-                                 headers={"Content-Type": "application/json"})
     try:
         for attempt in range(OLLAMA_TRIES):
+            if attempt:   # live: 500s follow Ollama restoring a cached checkpoint; a fresh prefix avoids it
+                body["prompt"] = f"(request {os.urandom(4).hex()})\n{prompt}"
+            req = urllib.request.Request(f"{host}/api/generate", data=json.dumps(body).encode(),
+                                         headers={"Content-Type": "application/json"})
             try:
                 with urllib.request.urlopen(req, timeout=900) as r:
                     reply = json.loads(r.read())
@@ -381,6 +387,10 @@ def ollama_generate(prompt: str, schema: dict | None) -> dict:
                     raise
                 _log(f"Ollama answered {e.code}; retrying ({attempt + 1}/{OLLAMA_TRIES - 1})")
                 time.sleep(5 * (attempt + 1))
+    except urllib.error.HTTPError as e:
+        if e.code >= 500:
+            raise OllamaHiccup(f"Ollama answered {e.code} {OLLAMA_TRIES} times") from None
+        raise ModelError(f"Ollama at {host} refused the request ({e})") from None
     except (OSError, urllib.error.URLError) as e:
         raise ModelError(f"could not reach Ollama at {host} ({e}); is `ollama serve` running?") from None
     except ValueError:
@@ -825,7 +835,10 @@ def fulfil_code(spec: dict, out: Path, generate=None, builds: int = MAX_BUILDS) 
             if b > 1:
                 shutil.rmtree(dirs.root, ignore_errors=True)
                 dirs = make_run_dirs()
-            res = _build(job, Path(out), generate, dirs)
+            try:
+                res = _build(job, Path(out), generate, dirs)
+            except OllamaHiccup as e:
+                res = {"ok": False, "error": str(e)}
             if res.get("ok"):
                 res["builds"] = b
                 break
@@ -858,7 +871,8 @@ def _build(job: Job, out: Path, generate, dirs: RunDirs) -> dict:
     extra = {"package.json": _package_json(plan)} if lang == "typescript" else {}
     for name, src in extra.items():
         (dirs.work / name).write_text(src)
-    regenerated, rounds, test_fixes = False, 0, 0
+    regenerated, rounds, test_fixes, note = False, 0, 0, ""
+    last_sig, same, adjudicated = None, 0, False
     while True:
         bad = parse_problem(lang, tests, plan.test_file, dirs)
         if bad:
@@ -899,12 +913,32 @@ def _build(job: Job, out: Path, generate, dirs: RunDirs) -> dict:
                     tests, regenerated = _ask_file(generate, tests_prompt(job, plan)), True
                     continue
                 failure = run.output
+                sig = _failed_tests(run.output) if lang == "python" else ()
+                same = same + 1 if sig and sig == last_sig else 1
+                last_sig = sig
+                if same >= 2 and not adjudicated and sig:
+                    adjudicated = True
+                    names = [n for n in sig]
+                    _log(f"{', '.join(names)} failed the same way twice: asking whether the test is wrong")
+                    cand = _ask_file(generate, adjudicate_prompt(job, plan, tests, impl, run.output, names))
+                    why = test_change_rejection(lang, tests, cand, names, impl, plan)
+                    if why is None and cand.strip() != tests.strip():
+                        _log("the test's expected value was corrected")
+                        tests = cand
+                        continue
+                    _log(f"kept the tests ({why or 'judged correct'}); back to repairing the code")
         if rounds >= MAX_REPAIRS:
             return {"ok": False, "error": f"the tests still fail after {MAX_REPAIRS} repair rounds: "
                                           f"{_last_line(failure)}"}
         rounds += 1
         _log(f"repair round {rounds}: {_last_line(failure)}")
-        impl = _ask_file(generate, repair_prompt(job, plan, tests, impl, failure))
+        cand = _ask_file(generate, repair_prompt(job, plan, tests, impl, note + failure))
+        why = repair_rejection(lang, cand, impl, plan, dirs)
+        if why:       # a repair never makes things worse: keep the last good module and say why
+            _log(f"repair round {rounds} rejected: {why}")
+            note = f"Your previous fix was rejected and discarded because {why}. Start again from the module shown.\n\n"
+        else:
+            impl, note = cand, ""
     _log(f"green: {run.passed} passed after {rounds} repair round(s); red check against a stub")
     ok, red = red_check(lang, {plan.module_file: impl, plan.test_file: tests, **extra},
                         plan.module_file, plan.test_file)
@@ -970,6 +1004,99 @@ def test_side_error(output: str, test_file: str, stem: str) -> bool:
                 return True
             where = None
     return False
+
+
+def _failed_tests(output: str) -> tuple[str, ...]:
+    """The failing test names and their assertion lines: the same tuple twice means stuck."""
+    names = tuple(sorted(set(re.findall(r"^FAILED \S+::(\w+)", output, re.M))))
+    return names
+
+
+class _MaskLiterals(ast.NodeTransformer):
+    def visit_Constant(self, node):
+        return ast.copy_location(ast.Constant(value="§"), node)
+
+
+def _defs(src: str) -> dict[str, str]:
+    tree = ast.parse(src)
+    return {n.name: n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+
+
+def test_change_rejection(lang: str, old: str, new: str, names: list[str], impl: str, plan: Plan) -> str | None:
+    """An adjudicated test may change only literal values (expected values, indexes) in the stuck
+    tests; everything else must be identical, and the suite must still fail against a stub."""
+    try:
+        a, b = _defs(old), _defs(new)
+    except SyntaxError as e:
+        return f"the corrected tests do not parse ({e.msg})"
+    if set(a) != set(b):
+        return "the corrected tests add or drop test functions"
+    for name in a:
+        if name in names:
+            if ast.dump(_MaskLiterals().visit(a[name])) != ast.dump(_MaskLiterals().visit(b[name])):
+                return f"{name} changed more than its expected values"
+        elif ast.dump(a[name]) != ast.dump(b[name]):
+            return f"{name} was not stuck but was changed"
+    weak = quality_problems(lang, new, plan.stem)
+    if weak:
+        return "; ".join(weak)
+    ok, _ = red_check(lang, {plan.module_file: impl, plan.test_file: new}, plan.module_file, plan.test_file)
+    return None if ok else "the corrected tests pass against a stub"
+
+
+def adjudicate_prompt(job: Job, plan: Plan, tests: str, impl: str, failure: str, names: list[str]) -> str:
+    fence = FENCE[job.lang]
+    return f"""TASK: decide whether a test is wrong. The test(s) {', '.join(names)} in `{plan.test_file}` failed
+the same way after the module was repaired, so the test's EXPECTED VALUE may be wrong.
+
+{_brief_block(job)}
+<module file="{plan.module_file}">
+{impl}
+</module>
+
+<tests file="{plan.test_file}">
+{tests}
+</tests>
+
+The failure, the same way twice:
+<failure>
+{failure[-4000:]}
+</failure>
+
+Work out by hand what correct code must produce for that input, following the brief.
+- If the test expects something the brief does not ask for (for example the wrong line of
+  pretty-printed JSON), correct ONLY the expected literal values (strings, numbers, indexes).
+  Do not change what is called, what is compared, or any other test.
+- If the test is right, change nothing.
+
+Reply with the whole test file in one ```{fence} block and nothing else."""
+
+
+def _api_names(plan: Plan) -> list[str]:
+    names = []
+    for sig in plan.api:
+        m = re.match(r"\s*(?:export\s+)?(?:async\s+)?(?:def\s+|function\s+)?(\w+)\s*\(", sig)
+        if m:
+            names.append(m.group(1))
+    return names
+
+
+def repair_rejection(lang: str, cand: str, base: str, plan: Plan, dirs: RunDirs) -> str | None:
+    """Why a repaired module must be discarded, or None. Only judged against a base that parses:
+    a broken base is no better than the candidate."""
+    if parse_problem(lang, base, plan.module_file, dirs):
+        return None
+    bad = parse_problem(lang, cand, plan.module_file, dirs)
+    if bad:
+        return f"it does not parse ({bad})"
+    if lang == "python":
+        missing = [n for n in _api_names(plan) if not re.search(rf"^\s*(?:async\s+)?def {n}\s*\(", cand, re.M)]
+    else:
+        missing = [n for n in _api_names(plan)
+                   if not re.search(rf"\bfunction\s+{n}\b|\b(?:const|let)\s+{n}\b", cand)]
+    if missing:
+        return f"it dropped the planned function(s) {', '.join(missing)}"
+    return None
 
 
 def _tests_at_fault(lang: str, output: str, plan: Plan) -> bool:

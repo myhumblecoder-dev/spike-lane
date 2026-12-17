@@ -375,7 +375,9 @@ def test_a_failing_implementation_is_repaired_and_the_tests_are_left_alone(tmp_p
 
 
 def test_it_gives_up_after_four_repair_rounds(tmp_path):
-    model = Scripted(PLAN, files(content=GOOD_TESTS), *[files(content=BUGGY_IMPL)] * 5)
+    # impl, repair 1, then the stuck-test judge keeps the tests, then repairs 2-4
+    model = Scripted(PLAN, files(content=GOOD_TESTS), *[files(content=BUGGY_IMPL)] * 2,
+                     files(content=GOOD_TESTS), *[files(content=BUGGY_IMPL)] * 3)
     res = fc.fulfil_code(SPEC, tmp_path / "out", generate=model, builds=1)
     assert res["ok"] is False and "4 repair" in res["error"]
     assert not model.replies
@@ -696,8 +698,11 @@ class Flaky500(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
+    prompts: list = []
+
     def do_POST(self):
-        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+        type(self).prompts.append(body["prompt"])
         type(self).calls += 1
         if type(self).calls <= type(self).fails:
             self.send_response(500)
@@ -725,3 +730,104 @@ def test_a_transient_ollama_500_is_retried(monkeypatch, fails, ok):
                 fc.ollama_generate("p", None)
     finally:
         srv.shutdown()
+
+
+# --- a repair never makes things worse: an unparseable or API-dropping reply is discarded ---
+# (live 2026-12-17: repairs that left syntax errors became the base for the next repair, and runs
+# drifted into 300-line files that no longer parsed)
+
+BROKEN_SYNTAX = GOOD_IMPL.replace("def top_words(", "def top_words(((")
+DROPS_API = GOOD_IMPL.split("def top_words(")[0]
+
+
+@pytest.mark.parametrize("bad,why", [(BROKEN_SYNTAX, "does not parse"), (DROPS_API, "top_words")])
+def test_a_bad_repair_is_discarded_and_the_next_repair_starts_from_the_last_good_module(tmp_path, bad, why):
+    # the rejected repair leaves the same failure twice, so the stuck-test judge (kept) comes first
+    model = Scripted(PLAN, files(content=GOOD_TESTS), files(content=BUGGY_IMPL),
+                     files(content=bad), files(content=GOOD_TESTS), files(content=GOOD_IMPL),
+                     files(content=README))
+    res = fc.fulfil_code(SPEC, tmp_path / "out", generate=model, builds=1)
+    assert deliverable(res)
+    second_repair = model.prompts[5]
+    assert BUGGY_IMPL.strip() in second_repair and bad.strip() not in second_repair
+    assert "rejected" in second_repair and why in second_repair
+
+
+
+def test_a_retry_after_a_500_cannot_reuse_ollamas_prompt_cache(monkeypatch):
+    """Live 2026-12-17: every 500 came 2-3 s in, right after Ollama restored a cached context
+    checkpoint for a near-identical prompt. A retry must not take that path again."""
+    Flaky500.fails, Flaky500.calls, Flaky500.prompts = 2, 0, []
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Flaky500)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    monkeypatch.setenv("OLLAMA_HOST", f"http://127.0.0.1:{srv.server_address[1]}")
+    monkeypatch.setattr(fc.time, "sleep", lambda s: None)
+    try:
+        fc.ollama_generate("TASK: the same long prompt", None)
+    finally:
+        srv.shutdown()
+    first, *retries = Flaky500.prompts
+    assert first == "TASK: the same long prompt"
+    assert len(set(Flaky500.prompts)) == 3                      # each retry starts differently
+    assert all(r.endswith("TASK: the same long prompt") for r in retries)
+
+
+# --- a test that keeps failing the same way may itself be wrong (live 2026-12-17: a test expected
+# line 2 of indent-4 JSON to be '    "a": "1"', but json.dumps gives '    {'; four code repairs
+# against it each ballooned into unparseable files) ---
+
+WRONG_EXPECTATION = GOOD_TESTS.replace('== [("b", 3), ("a", 2)]', '== [("b", 3), ("a", 3)]')
+
+
+def test_a_test_stuck_on_a_wrong_expectation_is_adjudicated_and_corrected(tmp_path):
+    model = Scripted(PLAN, files(content=WRONG_EXPECTATION), files(content=GOOD_IMPL),
+                     files(content=GOOD_IMPL),                        # repair 1: code was right already
+                     files(content=GOOD_TESTS), files(content=README))  # adjudication fixes the test
+    res = fc.fulfil_code(SPEC, tmp_path / "out", generate=model, builds=1)
+    d = deliverable(res)
+    judge = model.prompts[4]
+    assert "test_top_words_orders_by_count_then_word" in judge and "same way" in judge
+    assert (d / "test_wordfreq.py").read_text() == GOOD_TESTS
+
+
+def test_an_adjudication_that_keeps_the_test_goes_back_to_code_repairs(tmp_path):
+    model = Scripted(PLAN, files(content=GOOD_TESTS), files(content=BUGGY_IMPL),
+                     files(content=BUGGY_IMPL),                        # repair 1: same failure
+                     files(content=GOOD_TESTS),                        # judge: the test is right
+                     files(content=GOOD_IMPL), files(content=README))  # repair 2 fixes the code
+    res = fc.fulfil_code(SPEC, tmp_path / "out", generate=model, builds=1)
+    assert "same way" in model.prompts[4]                               # the judge was asked
+    assert deliverable(res) and model.prompts[5].startswith("TASK: fix the module")
+
+
+def test_adjudication_cannot_gut_a_test(tmp_path):
+    gutted = WRONG_EXPECTATION.replace('assert top_words("b a b c a b", 2) == [("b", 3), ("a", 3)]',
+                                       'assert top_words("b a b c a b", 2) is not None')
+    model = Scripted(PLAN, files(content=WRONG_EXPECTATION), files(content=GOOD_IMPL),
+                     files(content=GOOD_IMPL), files(content=gutted),
+                     files(content=GOOD_IMPL), files(content=GOOD_IMPL), files(content=GOOD_IMPL))
+    res = fc.fulfil_code(SPEC, tmp_path / "out", generate=model, builds=1)
+    assert "same way" in model.prompts[4]                               # the judge was asked
+    assert "is not None" not in model.prompts[5]                        # its gutted test was refused
+    assert res["ok"] is False
+
+
+def test_an_ollama_hiccup_that_outlasts_its_retries_costs_one_build_not_the_job(tmp_path):
+    scripted = Scripted(PLAN, PLAN, files(content=GOOD_TESTS), files(content=GOOD_IMPL), files(content=README))
+    calls = {"n": 0}
+
+    def gen(prompt, schema):
+        calls["n"] += 1
+        if calls["n"] == 2:                                    # build 1 dies mid-way on a 5xx
+            raise fc.OllamaHiccup("Ollama answered 500 three times")
+        return scripted(prompt, schema)
+
+    res = fc.fulfil_code(SPEC, tmp_path / "out", generate=gen)
+    assert res["ok"] is True and res["builds"] == 2
+
+
+def test_an_unreachable_ollama_still_stops_the_job_at_once(tmp_path):
+    def gen(prompt, schema):
+        raise fc.ModelError("could not reach Ollama at http://127.0.0.1:9")
+    res = fc.fulfil_code(SPEC, tmp_path / "out", generate=gen)
+    assert res["ok"] is False and "could not reach" in res["error"]
