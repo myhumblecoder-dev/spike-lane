@@ -630,9 +630,15 @@ IMPL_RULES = {
 
 def test_fix_prompt(job: Job, plan: Plan, tests: str, impl: str, failure: str) -> str:
     fence = FENCE[job.lang]
+    examples = ("a misspelt pytest helper, an undefined name, a wrong use of a fixture" if job.lang == "python"
+                else "an undefined name, a wrong Node API call, cleanup code that throws")
+    rules = ("""2. Read printed output exactly like this: `out, err = capsys.readouterr()`.
+3. Never compare printed text to one exact string: use `json.loads(out)`, `out.splitlines()` or `in`."""
+             if job.lang == "python" else
+             """2. Node built-ins only, imported at the top of the file.
+3. Temporary files need no cleanup: the whole folder is discarded after the run.""")
     return f"""TASK: fix the test file `{plan.test_file}`. The module `{plan.module_file}` is correct; the
-failure below comes from a mistake inside the tests themselves (a misspelt pytest helper, an undefined
-name, a wrong use of a fixture).
+failure below comes from a mistake inside the tests themselves ({examples}).
 
 {_brief_block(job)}
 <module file="{plan.module_file}">
@@ -650,8 +656,7 @@ What went wrong:
 
 Rules:
 1. Fix ONLY the mistake. Keep every test function and its name; keep what each test asserts.
-2. Read printed output exactly like this: `out, err = capsys.readouterr()`.
-3. Never compare printed text to one exact string: use `json.loads(out)`, `out.splitlines()` or `in`.
+{rules}
 
 Reply with the whole corrected test file in one ```{fence} block and nothing else."""
 
@@ -935,7 +940,8 @@ def _build(job: Job, out: Path, generate, dirs: RunDirs) -> dict:
             if failure_from_entry:
                 failure = failure_from_entry
             else:
-                if lang == "python" and test_side_error(run.output, plan.test_file, plan.stem):
+                if (test_side_error(run.output, plan.test_file, plan.stem) if lang == "python"
+                        else ts_test_side_error(run.output, plan.test_file, plan.module_file)):
                     if test_fixes >= MAX_TEST_FIXES:
                         return {"ok": False, "error": f"the tests are still broken after {MAX_TEST_FIXES} "
                                                       f"test fixes: {_last_line(run.output)}"}
@@ -1038,6 +1044,24 @@ def test_side_error(output: str, test_file: str, stem: str) -> bool:
             if where.endswith(test_file) and kind in ("AttributeError", "NameError") and stem not in msg:
                 return True
             where = None
+    return False
+
+
+_TAP_BLOCK = re.compile(r"^not ok \d+ - .*?(?=^(?:not ok|ok) \d+ |^\d+\.\.\d+|\Z)", re.M | re.S)
+
+
+def ts_test_side_error(output: str, test_file: str, module_file: str) -> bool:
+    """A TypeScript test that throws on its own (not an assertion, raised from the test file, the module
+    nowhere in the stack): no repair of the code can fix it, so the tests are fixed instead."""
+    for block in _TAP_BLOCK.findall(output):
+        if "code: 'ERR_ASSERTION'" in block or "stack: |-" not in block:
+            continue
+        frames = [l.strip() for l in block.split("stack: |-", 1)[1].splitlines()[1:] if l.strip() and l.strip() != "..."]
+        own = [f for f in frames if "node:" not in f.split("(")[-1]]
+        if any(f"/{module_file}:" in f for f in frames):
+            continue
+        if own and f"/{test_file}:" in own[0]:
+            return True
     return False
 
 

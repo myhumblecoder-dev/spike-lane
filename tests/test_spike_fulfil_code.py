@@ -911,3 +911,67 @@ def test_the_typescript_test_prompt_says_argv_has_no_program_name():
     job = fc.check_spec({**SPEC, "language": "typescript"})
     p = fc.tests_prompt(job, fc.make_plan(job, Scripted(TS_PLAN)))
     assert "never includes the program name" in p
+
+
+# --- a TypeScript test that breaks itself (live 2026-12-17: 2 of 6 wordfreq builds were lost repairing
+# correct code while every test died on its own `unlinkSync(tempDir)`, which macOS refuses for a folder) ---
+
+def _tap_failure(error: str, code: str, frame: str) -> str:
+    return f"""TAP version 13
+# Subtest: counts are case-insensitive
+not ok 1 - counts are case-insensitive
+  ---
+  duration_ms: 5.1
+  type: 'test'
+  location: '/T/spike-code-x/work/wordfreq.test.ts:8:1'
+  failureType: 'testCodeFailure'
+  error: "{error}"
+  code: '{code}'
+  stack: |-
+    unlinkSync (node:fs:2439:11)
+    {frame}
+    Test.runInAsyncScope (node:async_hooks:226:14)
+  ...
+1..1
+# pass 0
+# fail 1
+"""
+
+
+TS_SELF_BROKEN = _tap_failure("EPERM: operation not permitted, unlink '/T/spike-code-x/tmp/t-oxFc7U'", "EPERM",
+                              "TestContext.<anonymous> (file:///T/spike-code-x/work/wordfreq.test.ts:30:3)")
+
+
+def test_a_typescript_error_thrown_by_the_test_itself_is_the_tests_fault():
+    assert fc.ts_test_side_error(TS_SELF_BROKEN, "wordfreq.test.ts", "wordfreq.ts") is True
+
+
+def test_a_failed_typescript_assertion_is_the_codes_fault():
+    out = _tap_failure("Expected values to be strictly deep-equal", "ERR_ASSERTION",
+                       "TestContext.<anonymous> (file:///T/spike-code-x/work/wordfreq.test.ts:12:10)")
+    assert fc.ts_test_side_error(out, "wordfreq.test.ts", "wordfreq.ts") is False
+
+
+def test_a_typescript_error_raised_inside_the_module_is_the_codes_fault():
+    out = _tap_failure("ENOENT: no such file", "ENOENT",
+                       "countWords (file:///T/spike-code-x/work/wordfreq.ts:4:9)\n"
+                       "    TestContext.<anonymous> (file:///T/spike-code-x/work/wordfreq.test.ts:9:3)")
+    assert fc.ts_test_side_error(out, "wordfreq.test.ts", "wordfreq.ts") is False
+
+
+SELF_BREAKING_TS_TESTS = TS_TESTS.replace(
+    'import assert from "node:assert/strict";\n',
+    'import assert from "node:assert/strict";\nimport { mkdtempSync, unlinkSync } from "node:fs";\n'
+    'import { tmpdir } from "node:os";\nimport { join } from "node:path";\n').replace(
+    '  assert.deepEqual(countWords("The the THE"), { the: 3 });\n',
+    '  const dir = mkdtempSync(join(tmpdir(), "t-"));\n'
+    '  assert.deepEqual(countWords("The the THE"), { the: 3 });\n  unlinkSync(dir);\n')
+
+
+def test_a_typescript_suite_that_breaks_itself_gets_a_test_fix_not_a_code_repair(tmp_path):
+    model = Scripted(TS_PLAN, files(content=SELF_BREAKING_TS_TESTS), files(content=TS_IMPL),
+                     files(content=TS_TESTS), files(content=README))
+    res = fc.fulfil_code({**SPEC, "language": "typescript"}, tmp_path / "out", generate=model, builds=1)
+    assert res["ok"] is True and res["repair_rounds"] == 0
+    fix = model.prompts[3]
+    assert "fix the test file `wordfreq.test.ts`" in fix and "unlink" in fix and "pytest" not in fix
