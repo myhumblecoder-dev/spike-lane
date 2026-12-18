@@ -276,6 +276,10 @@ def _really_asserts(fn: ast.AST) -> bool:
             return True
         if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in ("raises", "fail"):
             return True
+        if (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr.startswith("assert")
+                and isinstance(n.func.value, ast.Name) and n.func.value.id == "self"
+                and not all(_constant_only(a) for a in n.args)):
+            return True                      # unittest: self.assertEqual(f(x), 3), not self.assertTrue(True)
     return False
 
 
@@ -497,6 +501,7 @@ class Job:
     brief: str
     acceptance: tuple[str, ...]
     name: str | None
+    tests: str = "pytest"      # python: "pytest" or "unittest" (stdlib only: the buyer installs nothing)
 
 
 @dataclass(frozen=True)
@@ -558,7 +563,32 @@ FENCE = {"python": "python", "typescript": "ts"}
 
 def tests_prompt(job: Job, plan: Plan) -> str:
     fence = FENCE[job.lang]
-    if job.lang == "python":
+    if job.tests == "unittest":
+        rules = f"""1. Start with `import unittest` and `from {plan.stem} import ...` naming the functions you use.
+2. One class `class Test{plan.stem.title().replace("_", "")}(unittest.TestCase):` with EXACTLY these test
+   methods (each takes `self`), with these exact names, nothing else:
+{_tests_block(plan)}
+3. Every test calls the module and checks exact expected values with self.assertEqual / self.assertIn /
+   self.assertRaises. Never self.assertTrue(True), never a test without a check.
+4. Python standard library only (pytest is not available). Temporary files go in a folder from
+   `tempfile.TemporaryDirectory()` used in a with block. Call a CLI as `main([...])` and check its return
+   code: never start subprocesses. argv never includes the program name.
+5. Capture printed output with `contextlib.redirect_stdout(io.StringIO())` (and redirect_stderr), then
+   compare `buf.getvalue().splitlines()` or check `"word" in buf.getvalue()`; never compare printed text
+   to one exact string. For JSON output compare `json.loads(buf.getvalue())`.
+6. No network, no sleeping. Each test 3-12 lines. End the file with:
+   if __name__ == "__main__":
+       unittest.main()
+7. main() RETURNS the exit code and never raises SystemExit for its own errors: check the returned
+   number, never use assertRaises(SystemExit).
+Example of a CLI test method:
+    def test_missing_file_exits_1(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = main(["nope.csv"])
+        self.assertEqual(code, 1)
+        self.assertIn("nope.csv", err.getvalue())"""
+    elif job.lang == "python":
         rules = f"""1. Start with `from {plan.stem} import ...` naming the functions you use (and `import pytest` if needed).
 2. Write EXACTLY these test functions, with these exact names, nothing else:
 {_tests_block(plan)}
@@ -632,7 +662,11 @@ def test_fix_prompt(job: Job, plan: Plan, tests: str, impl: str, failure: str) -
     fence = FENCE[job.lang]
     examples = ("a misspelt pytest helper, an undefined name, a wrong use of a fixture" if job.lang == "python"
                 else "an undefined name, a wrong Node API call, cleanup code that throws")
-    rules = ("""2. Read printed output exactly like this: `out, err = capsys.readouterr()`.
+    rules = ("""2. A unittest.TestCase class with self.assert* checks, standard library only (never pytest): the
+   buyer runs `python -m unittest`. Capture output with contextlib.redirect_stdout(io.StringIO()).
+3. Never compare printed text to one exact string: compare `getvalue().splitlines()` or use `in`."""
+             if job.tests == "unittest" else
+             """2. Read printed output exactly like this: `out, err = capsys.readouterr()`.
 3. Never compare printed text to one exact string: use `json.loads(out)`, `out.splitlines()` or `in`."""
              if job.lang == "python" else
              """2. Node built-ins only, imported at the top of the file.
@@ -738,7 +772,10 @@ def check_spec(spec: dict) -> Job:
     name = spec.get("name")
     if name is not None and (not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,39}", name)):
         raise SpecError("name must be a lowercase slug (letters, digits, - and _), at most 40 characters")
-    return Job(lang, brief.strip(), tuple(a.strip() for a in acc), name)
+    tests = spec.get("tests", "pytest" if lang == "python" else "node")
+    if (lang == "python" and tests not in ("pytest", "unittest")) or (lang != "python" and tests != "node"):
+        raise SpecError("tests must be \"pytest\" or \"unittest\" (python only)")
+    return Job(lang, brief.strip(), tuple(a.strip() for a in acc), name, tests)
 
 
 def _stem(raw: str, lang: str) -> str | None:
@@ -934,7 +971,17 @@ def _build(job: Job, out: Path, generate, dirs: RunDirs) -> dict:
                 entry = entry_problem(lang, dirs, plan.module_file)
                 clean_tree(dirs.work)
                 if not entry:
-                    break
+                    uni = unittest_problem(dirs, run.passed) if job.tests == "unittest" else None
+                    clean_tree(dirs.work)
+                    if not uni:
+                        break
+                    if test_fixes >= MAX_TEST_FIXES:
+                        return {"ok": False, "error": f"the tests still do not run under unittest after "
+                                                      f"{MAX_TEST_FIXES} test fixes: {_last_line(uni)}"}
+                    test_fixes += 1
+                    _log(f"test fix {test_fixes}: {_last_line(uni)}")
+                    tests = _ask_file(generate, test_fix_prompt(job, plan, tests, impl, uni))
+                    continue
                 run = None
             failure_from_entry = entry if run is None else None
             if failure_from_entry:
@@ -986,7 +1033,7 @@ def _build(job: Job, out: Path, generate, dirs: RunDirs) -> dict:
     if not ok:
         return {"ok": False, "error": f"the tests pass against a do-nothing stub ({red.passed} of "
                                       f"{red.passed + red.failed} passed), so they prove nothing"}
-    test_cmd = "python3 -m pytest -q" if lang == "python" else "node --test"
+    test_cmd = {"pytest": "python3 -m pytest -q", "unittest": "python3 -m unittest"}.get(job.tests, "node --test")
     readme = _ask_file(generate, readme_prompt(job, plan, impl, test_cmd), code=False)
     if test_cmd not in readme:
         readme += f"\n## Running the tests\n\n```bash\n{test_cmd}\n```\n"
@@ -1002,6 +1049,17 @@ def _build(job: Job, out: Path, generate, dirs: RunDirs) -> dict:
     return {"ok": True, "dir": str(final), "summary": plan.summary, "tests": f"{run.passed} passed",
             "files": sorted(str(p.relative_to(final)) for p in final.rglob("*") if p.is_file()),
             "engines": [dict(ENGINE)], "repair_rounds": rounds}
+
+
+def unittest_problem(dirs: RunDirs, expected: int) -> str | None:
+    """The buyer runs `python -m unittest`: it must find and pass every test pytest just passed."""
+    r = run_sandboxed([test_python(), "-m", "unittest", "-v"], dirs, timeout=RUN_TIMEOUT)
+    m = re.search(r"^Ran (\d+) tests?", r.out, re.M)
+    ran = int(m.group(1)) if m else 0
+    if r.rc == 0 and ran == expected:
+        return None
+    return (f"`python -m unittest` ran {ran} of the {expected} tests (exit {r.rc}): the tests must be "
+            f"unittest.TestCase methods using only the standard library.\n{r.out.strip()[-1500:]}")
 
 
 def entry_problem(lang: str, dirs: RunDirs, module_file: str) -> str | None:
@@ -1078,7 +1136,12 @@ class _MaskLiterals(ast.NodeTransformer):
 
 def _defs(src: str) -> dict[str, str]:
     tree = ast.parse(src)
-    return {n.name: n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    fns = (ast.FunctionDef, ast.AsyncFunctionDef)
+    out = {n.name: n for n in tree.body if isinstance(n, fns)}
+    for c in tree.body:                       # unittest: the tests are TestCase methods
+        if isinstance(c, ast.ClassDef):
+            out.update({f"{c.name}.{n.name}" if n.name in out else n.name: n for n in c.body if isinstance(n, fns)})
+    return out
 
 
 def test_change_rejection(lang: str, old: str, new: str, names: list[str], impl: str, plan: Plan) -> str | None:

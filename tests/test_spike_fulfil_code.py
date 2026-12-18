@@ -975,3 +975,77 @@ def test_a_typescript_suite_that_breaks_itself_gets_a_test_fix_not_a_code_repair
     assert res["ok"] is True and res["repair_rounds"] == 0
     fix = model.prompts[3]
     assert "fix the test file `wordfreq.test.ts`" in fix and "unlink" in fix and "pytest" not in fix
+
+
+# --- stdlib unittest suites (BotGuild gig dupfind, 2026-12-17: "`python -m unittest` passes using only the
+# standard library" is an acceptance criterion; pytest is a pip package) ---
+
+UNITTEST_TESTS = '''import unittest
+
+from wordfreq import count_words, top_words
+
+
+class TestWordfreq(unittest.TestCase):
+    def test_counts_are_case_insensitive(self):
+        self.assertEqual(count_words("The the THE"), {"the": 3})
+
+    def test_punctuation_is_ignored(self):
+        self.assertEqual(count_words("hi, hi!"), {"hi": 2})
+
+    def test_top_words_orders_by_count_then_word(self):
+        self.assertEqual(top_words("b a b c a b", 2), [("b", 3), ("a", 2)])
+
+    def test_empty_text_has_no_words(self):
+        self.assertEqual(count_words(""), {})
+
+
+if __name__ == "__main__":
+    unittest.main()
+'''
+UNITTEST_SPEC = {**SPEC, "tests": "unittest"}
+
+
+def test_a_python_spec_may_ask_for_stdlib_unittest():
+    assert fc.check_spec(SPEC).tests == "pytest"
+    assert fc.check_spec(UNITTEST_SPEC).tests == "unittest"
+    with pytest.raises(fc.SpecError):
+        fc.check_spec({**SPEC, "tests": "nose"})
+
+
+def test_the_unittest_prompt_asks_for_testcase_and_never_pytest():
+    job = fc.check_spec(UNITTEST_SPEC)
+    p = fc.tests_prompt(job, fc.make_plan(job, Scripted(PLAN)))
+    assert "unittest.TestCase" in p and "redirect_stdout" in p
+    assert "capsys" not in p and "tmp_path" not in p and "import pytest" not in p
+
+
+def test_a_unittest_suite_passes_the_quality_gate():
+    assert fc.quality_problems("python", UNITTEST_TESTS, "wordfreq") == []
+    hollow = UNITTEST_TESTS.replace('self.assertEqual(count_words(""), {})', 'self.assertTrue(True)')
+    assert fc.quality_problems("python", hollow, "wordfreq")
+
+
+def test_a_unittest_brief_delivers_a_suite_that_python_m_unittest_runs(tmp_path):
+    model = Scripted(PLAN, files(content=UNITTEST_TESTS), files(content=GOOD_IMPL), files(content=README))
+    res = fc.fulfil_code(UNITTEST_SPEC, tmp_path / "out", generate=model, builds=1)
+    d = deliverable(res)
+    assert res["tests"] == "4 passed"
+    assert "python3 -m unittest" in (d / "README.md").read_text()
+
+
+def test_a_pytest_style_suite_for_a_unittest_brief_is_sent_back_as_a_test_fix(tmp_path):
+    model = Scripted(PLAN, files(content=GOOD_TESTS), files(content=GOOD_IMPL),
+                     files(content=UNITTEST_TESTS), files(content=README))
+    res = fc.fulfil_code(UNITTEST_SPEC, tmp_path / "out", generate=model, builds=1)
+    assert res["ok"] is True and res["repair_rounds"] == 0
+    fix = model.prompts[3]
+    assert "fix the test file `test_wordfreq.py`" in fix and "python -m unittest" in fix
+
+
+def test_adjudication_reaches_unittest_methods():
+    corrected = UNITTEST_TESTS.replace('{"hi": 2}', '{"hi": 3}')
+    assert fc.test_change_rejection("python", UNITTEST_TESTS, corrected, ["test_punctuation_is_ignored"],
+                                    GOOD_IMPL, fc.make_plan(fc.check_spec(UNITTEST_SPEC), Scripted(PLAN))) is None
+    widened = UNITTEST_TESTS.replace('count_words("hi, hi!")', 'count_words("hi")')
+    assert fc.test_change_rejection("python", UNITTEST_TESTS, widened, ["test_empty_text_has_no_words"],
+                                    GOOD_IMPL, fc.make_plan(fc.check_spec(UNITTEST_SPEC), Scripted(PLAN)))
