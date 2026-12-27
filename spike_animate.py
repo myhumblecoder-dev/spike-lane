@@ -2728,6 +2728,23 @@ def describe_style(image: Path, model: str) -> str:
     return " ".join(str(reply.get("style", "")).split())
 
 
+def load_problems(d: dict, idea: str, notes: str = "", style: str = "") -> list[str]:
+    """What stops a draft from becoming a story at all, said so that the writer can fix it.
+
+    A draft can follow every rule of `lint_draft` and still not load: the schema takes an empty
+    text where the story needs a real one. Found live 2026-12-27 (an empty music caption)."""
+    import tempfile
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / "story.toml"
+            f.write_text(draft_to_toml(d, idea, notes, style=style))
+            load_story(f)
+    except (StoryError, KeyError, TypeError, ValueError) as e:
+        what = str(e) if isinstance(e, StoryError) else f"{type(e).__name__}: {e}"
+        return [f"the story cannot be used: {what}; fill it in with real words, do not leave it empty"]
+    return []
+
+
 def cmd_new(folder: Path, idea: str, shots: int, model: str, attempts: int = 3, notes: str = "",
             style_image: Path | None = None, parts: Parts = Parts(), look: str = "keyart") -> int:
     import spike_lane
@@ -2746,7 +2763,7 @@ def cmd_new(folder: Path, idea: str, shots: int, model: str, attempts: int = 3, 
         for attempt in range(1, attempts + 1):
             d = ollama_generate(writer_prompt(idea, shots, problems, previous=d if problems else None, notes=notes,
                                               style=style, parts=parts, look=look), model, draft_schema(parts))
-            problems = lint_draft(d, shots, parts)
+            problems = lint_draft(d, shots, parts) or load_problems(d, idea, notes, style=style)
             if not problems:
                 break
             _say(f"draft {attempt} broke {len(problems)} rule(s); asking for a fix …")

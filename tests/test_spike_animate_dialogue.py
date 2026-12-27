@@ -204,3 +204,15 @@ def test_short_narration_before_dialogue_is_fine():
     d = talking_draft()
     d["shots"][1]["narration"] = "Then he spoke."
     assert sa.lint_draft(d, shots=2) == []
+
+
+def test_a_draft_that_would_not_load_is_a_problem_the_writer_can_fix():
+    """Found in a desk rehearsal 2026-12-27: gemma left the music's caption empty. The draft passed every
+    rule, and the film then failed on "[music] is missing 'caption'" with nobody asked to fix it."""
+    good = talking_draft()
+    assert sa.load_problems(good, "an idea") == []
+    bad = talking_draft()
+    bad["music"] = {"caption": "", "structure": "[Instrumental]", "key": "C major"}
+    problems = sa.load_problems(bad, "an idea")
+    assert len(problems) == 1 and "[music]" in problems[0] and "caption" in problems[0]
+    assert "fill it in" in problems[0]
