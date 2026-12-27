@@ -24,6 +24,7 @@ sys.path.insert(0, str(HERE.parent))
 import fulfil_code as FC  # noqa: E402
 
 BRIEFS = HERE / "briefs"
+SWAP_STOP_MB = 1024.0
 
 
 def swap_mb() -> float:
@@ -90,6 +91,7 @@ def main(argv=None) -> int:
     rows = []
     # Models in the outer loop: each stays loaded for its runs, so no run pays for a 17 GB reload.
     for model in a.models.split(","):
+        stop = False
         for i in range(1, a.n + 1):
             for brief in a.briefs.split(","):
                 row = one(model, brief, i, out)
@@ -97,6 +99,14 @@ def main(argv=None) -> int:
                 with (out / "results.jsonl").open("a") as f:
                     f.write(json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **row}) + "\n")
                 print(json.dumps(row), flush=True)
+                # 36 GB: a model that makes the machine swap is not a candidate, and the rest of
+                # its runs would only measure the thrashing. Stop that model here.
+                if row["swap_growth_mb"] > SWAP_STOP_MB:
+                    print(json.dumps({"model": model, "stopped": f"swap grew {row['swap_growth_mb']:.0f} MB in one run"}), flush=True)
+                    stop = True
+                    break
+            if stop:
+                break
     print("\n" + summary(rows), flush=True)
     return 0
 
