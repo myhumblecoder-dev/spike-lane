@@ -328,10 +328,13 @@ def fulfil_video(spec: dict, out: Path) -> dict:
         final.unlink()
         return {"ok": False, "error": f"{final.name} is {zbytes} bytes, over the 10 MB upload limit"}
     seconds = media_seconds(mp4)
+    # The film's words stay beside the result: a guard has to read them before the film goes out.
+    kept_story = out / f"story-{seed}.toml"
+    shutil.copyfile(story_file, kept_story)
     if not os.environ.get("SPIKE_FULFIL_KEEP"):
         shutil.rmtree(work, ignore_errors=True)
     return {"ok": True, "files": [{"path": str(final), "mime": "application/zip", "bytes": zbytes, "seed": seed}],
-            "engines": engines,
+            "story": str(kept_story), "engines": engines,
             "summary": f"{seconds:.1f} s 1280x720 H.264/AAC ad film \"{story.title}\" ({size} bytes), zipped with "
                        "LICENSES.txt; made locally with commercially licensed models only (no MMAudio).",
             "machine_minutes": round((time.monotonic() - t0) / 60, 2)}

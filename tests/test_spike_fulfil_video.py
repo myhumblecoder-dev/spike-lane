@@ -270,3 +270,14 @@ def test_voices_are_recorded_before_the_film_and_the_film_gets_its_lengths(env):
     # 3 shots (this draft has no end card) can't reach 20 s: every shot runs as long as a clip can
     assert story.count(f"seconds = {sf.MAX_SHOT}") == 3
 
+
+
+def test_the_films_script_is_kept_beside_the_result_for_whoever_must_read_it(env):
+    """The desk's guard reads the words of a film before it is delivered (2026-12-27). The work
+    folder is removed after a good run, and the script went with it."""
+    rc, res = run(env, {"brief": BRIEF, "seconds": 12, "seed": 77})
+    assert rc == 0, res
+    story = Path(res["story"])
+    assert story == env[0] / "deliver" / "story-77.toml" and story.exists()
+    assert "[[shot]]" in story.read_text()
+    assert [f["path"] for f in res["files"]] == [str(env[0] / "deliver" / "film-77.zip")]   # it is not delivered
