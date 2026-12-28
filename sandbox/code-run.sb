@@ -41,3 +41,32 @@
   (literal "/usr/bin/ssh")
   (literal "/usr/bin/curl")
   (literal "/usr/bin/sudo"))
+
+;; --- What a file rule cannot stop (found by tests/test_sandbox_escape.py, 2026-12-28) ---
+
+;; Signals: the code may stop what it started, and nothing else on the machine.
+(deny signal)
+(allow signal (target same-sandbox))
+
+;; It may not look at other programs (their arguments can hold a secret).
+(deny process-info*)
+(allow process-info* (target self))
+(allow process-info* (target same-sandbox))
+
+;; System services. Asking one of them is how code gets out of a file sandbox: LaunchServices
+;; starts an app with no sandbox at all, the pasteboard hands over the clipboard. Model-written
+;; code gets none of them but the user directory (a test that asks "who am I" needs it).
+;; TOOL=yes is for a program of ours that only reads a design and draws it (OpenSCAD): it needs
+;; the screen services to render a picture, and a design cannot start a program.
+(if (equal? (param "TOOL") "yes")
+    (allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))
+    (begin
+      (deny mach-lookup)
+      (allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))
+      (deny iokit-open)))
+
+;; The arguments and the environment of every program of this user can be read through one
+;; system table, whatever process-info says. A key is often passed that way. Shut the table.
+(deny sysctl-read
+  (sysctl-name-prefix "kern.procargs")
+  (sysctl-name-prefix "kern.proc."))

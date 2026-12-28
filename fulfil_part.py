@@ -35,6 +35,7 @@ from spike_animate import ENGINE_LICENSES  # noqa: E402
 MAX_TRIES = 5
 PLAN_TRIES = 3
 BUILD_TIMEOUT = 120.0
+BUILD_MEMORY_MB = 2048          # OpenSCAD drawing a picture of a part held 254 MB when measured
 BED_MM = (220.0, 220.0, 250.0)      # a common desktop printer; a larger part is refused
 MAX_SCAD_BYTES = 60_000
 MAX_TRIANGLES = 600_000
@@ -582,7 +583,8 @@ def compose(part: str, plan: dict, brief: str) -> str:
 
 
 def _openscad(dirs, *args: str):
-    return fc.run_sandboxed(["openscad", "--backend=manifold", "--hardwarnings", *args], dirs, timeout=BUILD_TIMEOUT)
+    return fc.run_sandboxed(["openscad", "--backend=manifold", "--hardwarnings", *args], dirs, timeout=BUILD_TIMEOUT, tool=True,
+                            memory_mb=BUILD_MEMORY_MB)
 
 
 def _build_errors(output: str) -> list[str]:

@@ -16,6 +16,7 @@ whole process group. Epic 14.
 from __future__ import annotations
 
 import ast
+import ctypes
 import importlib.util
 import json
 import os
@@ -26,6 +27,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -46,6 +48,12 @@ OLLAMA_TRIES = 3                # one call: the first try plus two retries on a 
 MAX_BUILDS = 3                  # whole fresh builds (plan → tests → code); live, one build passes ~60-75%
 MAX_TEST_FIXES = 2              # targeted fixes of a test file whose own code is wrong
 RUN_TIMEOUT = 120.0             # seconds of wall clock for one sandboxed run
+RUN_MEMORY_MB = 1024            # the most memory one sandboxed run may hold, everything it starts included
+                                # (measured 2026-12-28: a pytest run holds 31 MB, node --test 41 MB)
+RUN_DISK_MB = 1024              # the most it may write
+RUN_PROCESSES = 200             # the most processes it may add to the machine
+WATCH_EVERY = 0.01              # seconds between two looks at a run: memory can be taken at gigabytes a second
+WATCH_ALL_EVERY = 50            # looks between two full searches for the run's processes (in between, only new ones are asked about)
 MAX_REPAIRS = 4
 MIN_TESTS = 4
 PLAN_TRIES = 3
@@ -96,6 +104,7 @@ class Ran:
     rc: int
     out: str
     timed_out: bool
+    peak_mb: int = 0     # the most memory the run held at once, everything it started included
 
 
 def make_run_dirs() -> RunDirs:
@@ -110,30 +119,170 @@ def _real_home() -> Path:
     return Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
 
 
-def run_sandboxed(cmd: list[str], dirs: RunDirs, timeout: float = RUN_TIMEOUT) -> Ran:
-    """Run `cmd` in dirs.work under sandbox-exec with a scrubbed environment; kill its process group at `timeout`."""
+# --- who is inside a run ---------------------------------------------------------------------
+# A process group is not enough: code can leave its group and its session, and then neither the
+# timeout nor a memory count finds it. The sandbox itself cannot be left, and it is inherited. So a
+# process belongs to a run when the system says three things about it: it is sandboxed, its sandbox
+# may read this run's folder, and its sandbox may NOT read the home folder nor another run's folder.
+# No other sandbox on the machine fits that.
+
+_SANDBOX_FILTER_PATH, _SANDBOX_NO_REPORT = 1, 0x40000000
+_PROC_UID_ONLY = 4
+
+
+class _Rusage(ctypes.Structure):       # rusage_info_v0
+    _fields_ = [("uuid", ctypes.c_uint8 * 16), ("user_time", ctypes.c_uint64), ("system_time", ctypes.c_uint64),
+                ("pkg_idle_wkups", ctypes.c_uint64), ("interrupt_wkups", ctypes.c_uint64), ("pageins", ctypes.c_uint64),
+                ("wired_size", ctypes.c_uint64), ("resident_size", ctypes.c_uint64), ("phys_footprint", ctypes.c_uint64),
+                ("proc_start_abstime", ctypes.c_uint64), ("proc_exit_abstime", ctypes.c_uint64)]
+
+
+def _system():
+    """The two system libraries the watch needs. Without them a run cannot be watched, so it does not start."""
+    if not hasattr(_system, "libs"):
+        try:
+            sandbox = ctypes.CDLL("/usr/lib/system/libsystem_sandbox.dylib")
+            sandbox.sandbox_check.restype = ctypes.c_int
+            sandbox.sandbox_check.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]   # then one path
+            proc = ctypes.CDLL("/usr/lib/libproc.dylib")
+            proc.proc_listpids.restype = ctypes.c_int
+            proc.proc_pid_rusage.restype = ctypes.c_int
+            _system.libs = (sandbox, proc)
+        except (OSError, AttributeError) as e:
+            raise ModelError(f"test environment broken: cannot watch a sandboxed run ({e})") from None
+    return _system.libs
+
+
+def _my_pids() -> list[int]:
+    _, proc = _system()
+    room = (ctypes.c_int * 8192)()
+    got = proc.proc_listpids(_PROC_UID_ONLY, os.getuid(), room, ctypes.sizeof(room))
+    return [pid for pid in room[:max(0, got) // ctypes.sizeof(ctypes.c_int)] if pid > 0]
+
+
+def _inside(dirs: RunDirs, older: frozenset[int] = frozenset()) -> list[int]:
+    """Every process of this run, wherever it went. `older` are processes that were there before the
+    run began: a quick look leaves them out."""
+    sandbox, _ = _system()
+    flags = _SANDBOX_FILTER_PATH | _SANDBOX_NO_REPORT
+
+    def may_read(pid: int, path) -> bool:
+        return sandbox.sandbox_check(pid, b"file-read-data", flags, ctypes.c_char_p(str(path).encode())) == 0
+
+    # The check answers for a path that exists: the run's folder, the folder all runs sit in, the home folder.
+    mine, other_run, home = dirs.work, dirs.root.parent, _real_home()
+    me = os.getpid()
+    return [pid for pid in _my_pids()
+            if pid != me and pid not in older and sandbox.sandbox_check(pid, None, 0) == 1
+            and may_read(pid, mine) and not may_read(pid, other_run) and not may_read(pid, home)]
+
+
+def _footprint_mb(pids: list[int]) -> int:
+    """Memory these processes hold, squeezed and swapped pages included (a plain resident count misses those)."""
+    _, proc = _system()
+    total, use = 0, _Rusage()
+    for pid in pids:
+        if proc.proc_pid_rusage(pid, 0, ctypes.byref(use)) == 0:
+            total += use.phys_footprint
+    return total >> 20
+
+
+def _folder_mb(root: Path) -> int:
+    total, stack = 0, [str(root)]
+    while stack:
+        try:
+            with os.scandir(stack.pop()) as entries:
+                for e in entries:
+                    if e.is_dir(follow_symlinks=False):
+                        stack.append(e.path)
+                    else:
+                        total += e.stat(follow_symlinks=False).st_size
+        except OSError:
+            pass
+    return total >> 20
+
+
+def _kill(pids: list[int]) -> None:
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+def run_sandboxed(cmd: list[str], dirs: RunDirs, timeout: float = RUN_TIMEOUT, memory_mb: int | None = None,
+                  disk_mb: int | None = None, tool: bool = False) -> Ran:
+    """Run `cmd` in dirs.work under sandbox-exec with a scrubbed environment, and watch it.
+
+    It ends at `timeout`, or when everything it started holds more than `memory_mb` together, or when
+    its folders pass `disk_mb`. Nothing it started outlives it. `tool` is for a program of ours that
+    reads a design and draws it (see the profile); model-written code never gets it.
+    """
+    memory_mb, disk_mb = memory_mb or RUN_MEMORY_MB, disk_mb or RUN_DISK_MB
+    _system()
     env = {"PATH": SAFE_PATH, "HOME": str(dirs.work), "TMPDIR": f"{dirs.tmp}/", "LANG": "en_US.UTF-8",
            "PYTHONDONTWRITEBYTECODE": "1", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "NO_COLOR": "1"}
     full = ["/usr/bin/sandbox-exec", "-f", str(SANDBOX_PROFILE), "-D", f"WORK={dirs.work}",
-            "-D", f"TMP={dirs.tmp}", "-D", f"HOME={_real_home()}", "-D", f"PYENV={_pyenv_root()}", *cmd]
-    p = subprocess.Popen(full, cwd=dirs.work, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            "-D", f"TMP={dirs.tmp}", "-D", f"HOME={_real_home()}", "-D", f"PYENV={_pyenv_root()}",
+            "-D", f"TOOL={'yes' if tool else 'no'}", *cmd]
+    # Limits the system itself keeps, set before the sandbox starts and inherited by all it starts:
+    # how many processes this user may have when it asks for one more, the size of one file, no core file.
+    limits = ["/bin/sh", "-c", 'ulimit -u "$1"; ulimit -f "$2"; ulimit -c 0; shift 2; exec "$@"', "sh",
+              str(len(_my_pids()) + RUN_PROCESSES), str(disk_mb * 1024)]      # this shell counts a file in blocks of 1024
+    older = frozenset(_my_pids())
+    p = subprocess.Popen(limits + full, cwd=dirs.work, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, start_new_session=True)
+    done, why, peak = threading.Event(), [], [0]
+
+    def watch() -> None:
+        looks = 0
+        while True:
+            # A process number can be given out again, so now and then every process is asked about.
+            pids = _inside(dirs) if looks % WATCH_ALL_EVERY == WATCH_ALL_EVERY - 1 else _inside(dirs, older)
+            looks += 1
+            held = _footprint_mb(pids)
+            peak[0] = max(peak[0], held)
+            if held > memory_mb:
+                why.append(f"used more than {memory_mb} MB of memory")
+            elif _folder_mb(dirs.root) > disk_mb:
+                why.append(f"wrote more than {disk_mb} MB to disk")
+            if why:
+                _killpg(p.pid)
+                _kill(_inside(dirs))
+                return
+            if done.wait(WATCH_EVERY):
+                return
+
+    watcher = threading.Thread(target=watch, daemon=True)
+    watcher.start()
     timed_out = False
     try:
         out, _ = p.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         timed_out = True
         _killpg(p.pid)
+        _kill(_inside(dirs))
         try:
             out, _ = p.communicate(timeout=10)
         except subprocess.TimeoutExpired:      # a descendant left the group but holds the pipe
             p.kill()
             out = b""
-    _killpg(p.pid)                             # nothing it started outlives it
+    done.set()
+    watcher.join(timeout=5)
+    _killpg(p.pid)                             # nothing it started outlives it:
+    for _ in range(20):                        # the group first, then whatever left the group
+        left = _inside(dirs)
+        if not left:
+            break
+        _kill(left)
+        time.sleep(0.05)
     text = out.decode("utf-8", "replace")[-20000:]
-    if timed_out:
+    if why:
+        text += f"\n[spike-fulfil] killed: {why[0]}"
+    elif timed_out:
         text += f"\n[spike-fulfil] killed: ran longer than {timeout:.0f} s"
-    return Ran(p.returncode if p.returncode is not None else -9, text, timed_out)
+    rc = p.returncode if p.returncode is not None else -9
+    return Ran(-9 if why and rc == 0 else rc, text, timed_out, peak[0])
 
 
 def _killpg(pid: int) -> None:

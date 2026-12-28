@@ -219,7 +219,22 @@ Result: `{ok, dir, files, tests: "N passed", summary, engines, repair_rounds, ma
 Generated code only ever runs under `sandbox-exec -f sandbox/code-run.sb`: no network, writes only to
 the run's own temp folders, no reads of `/Users` (secrets, ~/.ssh, ~/.openclaw, ~/.claude, keychains,
 ~/Projects …) or other temp folders, keychain/AppleEvents services and `security`/`osascript`/`curl`
-refused, a scrubbed environment (HOME is the work folder) and a 120 s limit that kills the process group.
+refused, a scrubbed environment (HOME is the work folder) and a 120 s limit.
+
+A file sandbox alone can be left, so the run is also held in these ways (`tests/test_sandbox_escape.py`
+tries each way out, with a control that shows the trick works outside the sandbox):
+
+- **No system services** but the user directory. Asking LaunchServices to open an app started that app
+  with no sandbox at all; the pasteboard handed over the clipboard. OpenSCAD, which only reads a design
+  and draws it, keeps the screen services it needs for a picture (`tool=True`).
+- **No signals** to anything the run did not start, and **no look** at other programs or their arguments.
+- **Memory, disk and processes are counted.** A watch looks every 10 ms at everything the run started and
+  ends it above 1 GB of memory (2 GB for OpenSCAD) or 1 GB written. macOS has no limit of its own for
+  either. One file cannot pass the disk limit, and the run can add at most 200 processes.
+- **Nothing outlives the run.** A child can leave its process group and session, but not the sandbox.
+  So the watch asks the system which processes sit in this run's sandbox, and ends those.
+
+`Ran.peak_mb` says how much memory a run held.
 
 ## License
 
