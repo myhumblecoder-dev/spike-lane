@@ -213,6 +213,8 @@ def stl_facts(path: Path) -> dict:
                 parent.append(i)
             corner_ids.append(i)
             p = struct.unpack("<3f", key)
+            if not all(math.isfinite(v) for v in p):
+                raise ValueError(f"{Path(path).name} has a corner that is no number")
             pts.append(p)
             for axis in range(3):
                 lo[axis] = min(lo[axis], p[axis])

@@ -125,6 +125,17 @@ def test_a_file_that_is_no_stl_gives_no_facts(tmp_path):
         fp.stl_facts(tmp_path / "x.stl")
 
 
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_a_corner_that_is_no_number_is_refused(tmp_path, bad):
+    """A size or a volume worked out from such a corner is nonsense, and a comparison with it is always false."""
+    import struct
+    raw = bytearray(build(tmp_path, PLATE).read_bytes())
+    struct.pack_into("<f", raw, 84 + 12 + 4, bad)          # y of the first corner of the first triangle
+    (tmp_path / "bad.stl").write_bytes(raw)
+    with pytest.raises(ValueError, match="number"):
+        fp.stl_facts(tmp_path / "bad.stl")
+
+
 # --- what is wrong with it, in words the model can act on --------------------------------------------
 
 GOOD = {"size_mm": (40.0, 20.0, 5.0), "min_mm": (0.0, 0.0, 0.0), "watertight": True, "bodies": 1, "through_holes": 2,
