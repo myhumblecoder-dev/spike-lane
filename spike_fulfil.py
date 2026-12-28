@@ -3,6 +3,7 @@
     spike-fulfil image --spec SPEC.json --out DIR
     spike-fulfil video --spec SPEC.json --out DIR
     spike-fulfil code  --spec SPEC.json --out DIR
+    spike-fulfil part  --spec SPEC.json --out DIR
 
 Spec (image): {"prompt": str, "n": 1-4, "seed"?: int, "width"?: 256-2048, "height"?: 256-2048}
 Spec (video): {"brief": str (20-2000 chars), "seconds"?: 6-20 (15), "seed"?: int, "aspect"?: "16:9",
@@ -12,6 +13,9 @@ Spec (video): {"brief": str (20-2000 chars), "seconds"?: 6-20 (15), "seed"?: int
 Spec (code):  {"brief": str, "language": "python"|"typescript", "name"?: slug, "acceptance"?: [str]}
       Source + passing tests written only by the local gemma4:26b (fulfil_code.py), in DIR/<name>/;
       its result is {"ok", "dir", "files", "tests", "summary", "engines", "machine_minutes"}.
+Spec (part):  {"brief": str (20-2000 chars), "name"?: slug, "size_mm"?: [x, y, z] (a number or null each)}
+      A print-ready 3D part designed in OpenSCAD by the local gemma4:26b and measured after it is built
+      (fulfil_part.py): DIR/<name>.scad, .stl, .3mf, three pictures and a README.
 Result: {"ok", "files": [{"path", "mime", "bytes", "seed"}], "summary", "engines", "machine_minutes"}
         or {"ok": false, "error"}.  Exit 0 ok, 1 the work failed, 2 a bad spec.
 
@@ -39,6 +43,7 @@ sys.path.insert(0, str(HERE))
 from spike_animate import (ENGINE_LICENSES, licenses_used, load_story, media_seconds,  # noqa: E402
                            StoryError, shot_len, shot_seconds)
 from fulfil_code import SpecError as CodeSpecError, fulfil_code  # noqa: E402
+from fulfil_part import SpecError as PartSpecError, fulfil_part  # noqa: E402
 
 UPLOAD_LIMIT = 10 * 1024 * 1024   # BotGuild's per-file upload limit
 MAX_VARIANTS = 4
@@ -342,7 +347,7 @@ def fulfil_video(spec: dict, out: Path) -> dict:
 
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="spike-fulfil", description=__doc__.split("\n")[0])
-    ap.add_argument("kind", choices=["image", "video", "code"])
+    ap.add_argument("kind", choices=["image", "video", "code", "part"])
     ap.add_argument("--spec", required=True, type=Path)
     ap.add_argument("--out", required=True, type=Path)
     a = ap.parse_args(argv)
@@ -350,9 +355,9 @@ def main(argv: list[str]) -> int:
         spec = json.loads(a.spec.read_text())
         if not isinstance(spec, dict):
             raise SpecError("spec must be a JSON object")
-        res = {"image": fulfil_image, "video": fulfil_video, "code": fulfil_code}[a.kind](spec, a.out)
+        res = {"image": fulfil_image, "video": fulfil_video, "code": fulfil_code, "part": fulfil_part}[a.kind](spec, a.out)
         rc = 0 if res["ok"] else 1
-    except (SpecError, CodeSpecError, json.JSONDecodeError, OSError) as e:
+    except (SpecError, CodeSpecError, PartSpecError, json.JSONDecodeError, OSError) as e:
         res, rc = {"ok": False, "error": str(e)}, 2
     print(json.dumps(res), flush=True)
     return rc

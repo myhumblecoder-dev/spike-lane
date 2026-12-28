@@ -740,6 +740,10 @@ ENGINE_LICENSES = {
     # spike-fulfil code: writes the code deliverable. Gemma 4 ships under Apache-2.0 (the license
     # embedded in the Ollama model, `ollama show gemma4:26b --license`, checked 2026-12-17).
     "coder": EngineLicense("apache-2.0", True, "Gemma 4 26B (gemma4:26b, Google) via local Ollama"),
+    # spike-fulfil part: builds the design. OpenSCAD is a tool under GPL-2.0-or-later; a design
+    # written for it and the solid it makes are the author's own work (openscad.org FAQ, checked 2026-12-27).
+    "cad": EngineLicense("gpl-2.0-or-later (the tool only; designs and their output are not covered)", True,
+                         "OpenSCAD snapshot with the Manifold backend; no model weights"),
 }
 
 

@@ -386,7 +386,7 @@ def _host() -> str:
 _STOP_TOKENS = re.compile(r"<(?:end_of_turn|start_of_turn|eos|bos|\|[^|>]{0,40}\|)>")
 
 
-def ollama_generate(prompt: str, schema: dict | None) -> dict:
+def ollama_generate(prompt: str, schema: dict | None, images: list[str] | None = None) -> dict:
     """One call to the local gemma4:26b (no thinking, low temperature).
 
     With a schema the reply is constrained JSON. Without one it is a file as raw text ({"content"}),
@@ -397,6 +397,8 @@ def ollama_generate(prompt: str, schema: dict | None) -> dict:
             "keep_alive": "120s", "options": {"temperature": 0.2, "num_ctx": 16384, "num_predict": 8192}}
     if schema is not None:
         body["format"] = schema
+    if images:                                             # base64 pictures, for a model that sees
+        body["images"] = images
     try:
         for attempt in range(OLLAMA_TRIES):
             if attempt:   # live: 500s follow Ollama restoring a cached checkpoint; a fresh prefix avoids it
